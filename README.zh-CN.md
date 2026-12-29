@@ -30,11 +30,20 @@ G7e、G7 等新型 GPU 实例的按需容量，经常在所选区域申请失败
 
 ## 界面
 
-| | |
-|---|---|
-| ![总览](docs/images/console-overview.png) | ![新建任务](docs/images/console-new-task.png) |
-| ![任务进度](docs/images/console-task-detail.png) | ![节点](docs/images/console-nodes.png) |
-| ![节点详情](docs/images/console-node-drawer.png) | ![机型与区域](docs/images/console-catalog.png) |
+<table>
+  <tr>
+    <td width="50%"><img src="docs/images/console-overview.png" alt="总览"><br><sub><b>总览</b></sub></td>
+    <td width="50%"><img src="docs/images/console-new-task.png" alt="新建任务"><br><sub><b>新建任务</b></sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/images/console-task-detail.png" alt="任务进度"><br><sub><b>任务进度</b></sub></td>
+    <td width="50%"><img src="docs/images/console-nodes.png" alt="节点"><br><sub><b>节点</b></sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/images/console-node-drawer.png" alt="节点详情"><br><sub><b>节点详情</b></sub></td>
+    <td width="50%"><img src="docs/images/console-catalog.png" alt="机型与区域"><br><sub><b>机型与区域</b></sub></td>
+  </tr>
+</table>
 
 ## 架构
 

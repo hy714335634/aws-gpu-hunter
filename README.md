@@ -34,7 +34,7 @@ asked for, notifies you, and lets you lock each instance with an On-Demand Capac
 
 ## Features
 
-| | |
+| Feature | What it does |
 |---|---|
 | **Cross-Region acquisition** | Up to 33 commercial Regions in parallel, one loop per Region, with priorities, an hourly price ceiling and expiry |
 | **Exact fulfilment** | A DynamoDB transaction claims each instance before it is launched, so parallel Regions never launch more than requested |
