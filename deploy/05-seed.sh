@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # 第 5 步：把各区域的资源 ID 和全局设置写进状态表，再让控制器查询机型规格、支持的可用区、价格和初始权重。
 # 资源 ID 每次刷新；启用开关、权重、密钥对、模板版本、堡垒机和通知设置只在没有时写入，不覆盖控制台里改过的值。
+# 附加标签、放行的机型和通知主题每次按配置写入；轮询间隔、台数上限、有效期、闲置检测只在 config.env 里填了时写入。
+# 实例只开在私有子网里，放 NAT 的公有子网不写进区域配置。
 # 初始权重 = 0.5 × Spot placement score/10 + 0.3 × min(支持的可用区数, 4)/4。之后在控制台改。
 . "$(dirname "$0")/lib.sh"
 usage() { echo "用法: ./05-seed.sh [--config 文件] [--region 区域]... [--apply]"; }
@@ -8,9 +10,9 @@ parse_args "$@"; load_config; check_account
 
 R=$CONTROL_REGION
 A=$ACCOUNT_ID
-# 生成登录命令用的堡垒机地址；没单独给时用 BASTION_CIDR 里的单个 IP
+# 生成登录命令用的堡垒机地址；没单独给时用 BASTION_CIDR 里第一个单个 IP
 HOST="${BASTION_HOST:-}"
-if [ -z "$HOST" ]; then case "$(bastion_cidr)" in */32) HOST=$(bastion_cidr); HOST="${HOST%/32}" ;; esac; fi
+[ -n "$HOST" ] || HOST=$(bastion_cidrs | sed -n 's#/32$##p' | head -1)
 
 write_item() { # pk sk 表达式 名称JSON 值JSON
   aws dynamodb update-item --region $R --table-name $TABLE_NAME \
@@ -32,7 +34,7 @@ seed_region() {
   vpc=$(first aws ec2 describe-vpcs --region "$r" --filters "Name=tag:app,Values=$APP" "Name=cidr,Values=$(region_net "$r").0/26" --query 'Vpcs[0].VpcId' --output text)
   if [ -z "$vpc" ]; then log "  还没有网络，跳过"; return 0; fi
   sg=$(first aws ec2 describe-security-groups --region "$r" --filters "Name=vpc-id,Values=$vpc" "Name=group-name,Values=gpu-hunter-access" --query 'SecurityGroups[0].GroupId' --output text)
-  subnets=$(aws ec2 describe-subnets --region "$r" --filters "Name=vpc-id,Values=$vpc" --query 'Subnets[].{az_id:AvailabilityZoneId,az_name:AvailabilityZone,subnet_id:SubnetId}' --output json | jq -c 'sort_by(.az_id)')
+  subnets=$(private_subnets "$r" "$vpc" | jq -c 'map({az_id:.AvailabilityZoneId, az_name:.AvailabilityZone, subnet_id:.SubnetId}) | sort_by(.az_id)')
   lt=$(first aws ec2 describe-launch-templates --region "$r" --filters "Name=launch-template-name,Values=gpu-hunter" --query 'LaunchTemplates[0].LaunchTemplateId' --output text)
   machine="arn:aws:states:$r:$A:stateMachine:gpu-hunter-loop"
   quiet_exists aws stepfunctions describe-state-machine --region "$r" --state-machine-arn "$machine" || machine=""
@@ -49,17 +51,32 @@ resolve_regions
 log "1/3 区域资源"
 for_each_region seed_region
 
+idle_field() { # 字段名 DynamoDB值JSON
+  write_item SETTINGS GLOBAL 'SET #i.#f = :v' "$(jq -nc --arg f "$1" '{"#i":"idle","#f":$f}')" "$(jq -nc --argjson v "$2" '{":v":$v}')"
+}
+
 log "2/3 全局设置"
 TOPIC_ARN="arn:aws:sns:$R:$A:gpu-hunter-notify"
 if [ "$APPLY" -eq 1 ]; then
-  set_json=$(jq -nc --arg role "arn:aws:iam::$A:role/gpu-hunter-control" --arg a "$A" --argjson fams "$(families_json)" \
-    '{control_role_arn:$role, account:$a, allowed_families:$fams}')
-  keep_json=$(jq -nc --arg host "$HOST" --arg user "${BASTION_USER:-ec2-user}" --arg topic "$TOPIC_ARN" \
+  set_json=$(jq -nc --arg role "arn:aws:iam::$A:role/gpu-hunter-console-control" --arg a "$A" --argjson fams "$(families_json)" \
+    --argjson tags "$EXTRA_TAGS_JSON" --argjson topics "$(allowed_topics_json)" \
+    --arg interval "${POLL_INTERVAL_SECONDS:-}" --arg count "${MAX_COUNT_PER_TYPE:-}" --arg expire "${DEFAULT_EXPIRE_HOURS:-}" '
+    {control_role_arn:$role, account:$a, allowed_families:$fams, extra_tags:$tags, allowed_topics:$topics}
+    + ([["interval_seconds", $interval], ["max_count_per_type", $count], ["default_expire_hours", $expire]]
+       | map(select(.[1] != "") | {(.[0]): (.[1] | tonumber)}) | add // {})')
+  keep_json=$(jq -nc --arg host "$HOST" --arg user "${BASTION_USER:-ec2-user}" --arg topic "$TOPIC_ARN" --argjson set "$set_json" \
     '{interval_seconds:30, max_count_per_type:8, max_launch_calls_per_tick:16, default_expire_hours:0,
-      notify:{topic_arn:$topic}} + (if $host == "" then {} else {bastion:{host:$host, user:$user}} end)')
+      notify:{topic_arn:$topic}} + (if $host == "" then {} else {bastion:{host:$host, user:$user}} end)
+     | with_entries(select(.key as $k | $set | has($k) | not))')
   put_fields SETTINGS GLOBAL "$set_json" "$keep_json"
+  if [ -n "${IDLE_DETECTION:-}${IDLE_THRESHOLD_PERCENT:-}${IDLE_MINUTES:-}" ]; then
+    write_item SETTINGS GLOBAL 'SET #i = if_not_exists(#i, :e)' '{"#i":"idle"}' '{":e":{"M":{}}}'
+    [ -z "${IDLE_DETECTION:-}" ] || idle_field enabled "{\"BOOL\":$([ "$IDLE_DETECTION" = yes ] && echo true || echo false)}"
+    [ -z "${IDLE_THRESHOLD_PERCENT:-}" ] || idle_field threshold "{\"N\":\"$((10#$IDLE_THRESHOLD_PERCENT))\"}"
+    [ -z "${IDLE_MINUTES:-}" ] || idle_field minutes "{\"N\":\"$((10#$IDLE_MINUTES))\"}"
+  fi
   did "全局设置"
-else plan "写入全局设置（账号、control role、允许的机型、堡垒机 ${HOST:-未配置}）"; fi
+else plan "写入全局设置（账号、control role、放行的机型和通知主题、附加标签、堡垒机 ${HOST:-未配置}）"; fi
 
 log "3/3 机型目录（规格、支持的可用区、价格、初始权重）"
 if [ "$APPLY" -eq 1 ]; then

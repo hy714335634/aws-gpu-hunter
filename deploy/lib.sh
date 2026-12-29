@@ -49,7 +49,7 @@ parse_args() {
       --region) [ $# -ge 2 ] || die "--region 缺少值"; ONLY_REGIONS="$ONLY_REGIONS $2"; shift ;;
       --config) [ $# -ge 2 ] || die "--config 缺少值"; CONFIG_FILE="$2"; shift ;;
       -h|--help) usage; exit 0 ;;
-      *) die "未知参数: $1（-h 查看用法）" ;;
+      *) die "未知参数: ${1}（-h 查看用法）" ;;
     esac
     shift
   done
@@ -65,6 +65,9 @@ parse_vpc_cidr() {
   { [ "$a" -eq 10 ] || { [ "$a" -eq 172 ] && [ "$b" -ge 16 ] && [ "$b" -le 31 ]; } ||
     { [ "$a" -eq 192 ] && [ "$b" -eq 168 ]; } || { [ "$a" -eq 100 ] && [ "$b" -ge 64 ] && [ "$b" -le 127 ]; }; } ||
     die "VPC_CIDR 要用私有地址段（10/8、172.16/12、192.168/16 或 100.64/10）: $VPC_CIDR"
+  # 可用区超过 4 个和开 NAT 时要给 VPC 追加网段，AWS 不允许从这两段追加
+  { { [ "$a" -eq 10 ] && [ "$b" -eq 0 ]; } || { [ "$a" -eq 172 ] && [ "$b" -eq 31 ]; }; } &&
+    die "VPC_CIDR 不能在 10.0.0.0/16 或 172.31.0.0/16 里（AWS 不允许从这两段给 VPC 追加网段）: $VPC_CIDR"
   CIDR_PREFIX="$a.$b" CIDR_THIRD=$c
 }
 region_net() { echo "$CIDR_PREFIX.$((CIDR_THIRD + $(slot_of "$1")))"; } # 区域的 /24，例如 10.200.3
@@ -82,23 +85,117 @@ load_config() {
   . "$CONFIG_FILE"
   require ACCOUNT_ID
   case "$ACCOUNT_ID" in [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) ;; *) die "ACCOUNT_ID 必须是 12 位数字: $ACCOUNT_ID" ;; esac
+  command -v jq >/dev/null || die "需要 jq"
   KEY_NAME="${KEY_NAME:-gpu-hunter}"
   CONTROL_REGION="${CONTROL_REGION:-us-east-1}"
   [ -n "$(slot_of "$CONTROL_REGION")" ] || die "CONTROL_REGION 不在支持的区域清单内: $CONTROL_REGION"
   REGIONS="${REGIONS:-}"; REGIONS="${REGIONS//,/ }"
   VPC_CIDR="${VPC_CIDR:-10.200.0.0/18}"
   parse_vpc_cidr
-  INSTANCE_TYPES="${INSTANCE_TYPES:-g7e.48xlarge g7.48xlarge}"
-  # IAM 允许区域函数申请的机型（写法同 StringLike）。控制台只能添加这个范围里的机型
-  local t fams="${ALLOWED_FAMILIES:-g*.* p*.* trn*.* inf*.* dl*.*}"
+  INSTANCE_TYPES="${INSTANCE_TYPES:-g7e.48xlarge g7.48xlarge}"; INSTANCE_TYPES="${INSTANCE_TYPES//,/ }"
+  load_options
+}
+
+# ---------- 可选项：默认值和校验。有一项不对就停，不带着半截配置部署 ----------
+yes_no() { # yes_no 名称 值 默认值
+  case "$(printf '%s' "${2:-$3}" | tr '[:upper:]' '[:lower:]')" in
+    yes|true|1) echo yes ;;
+    no|false|0) echo no ;;
+    *) die "$1 要写 yes 或 no: $2" ;;
+  esac
+}
+int_range() { # int_range 名称 值 最小 最大；值为空时不检查
+  [ -n "$2" ] || return 0
+  case "$2" in *[!0-9]*) die "$1 要填整数: $2" ;; esac
+  { [ "$((10#$2))" -ge "$3" ] && [ "$((10#$2))" -le "$4" ]; } || die "$1 要在 $3 到 $4 之间: $2"
+}
+matches() { grep -Eq "$2" <<<"$1"; }
+
+load_options() {
+  local t p hit add fams
+  # 网络
+  NAT_GATEWAY=$(yes_no NAT_GATEWAY "${NAT_GATEWAY:-}" no)
+  bastion_cidrs >/dev/null
+  BASTION_PORTS="${BASTION_PORTS:-22}"; BASTION_PORTS="${BASTION_PORTS//,/ }"
   set -f
+  for t in $BASTION_PORTS; do int_range BASTION_PORTS "$t" 1 65535; done
+  # IAM 允许申请和预留的机型（写法同 StringLike）。没填时只放行 INSTANCE_TYPES 用到的系列
+  fams="${ALLOWED_FAMILIES:-}"; fams="${fams//,/ }"
+  for p in $fams; do matches "$p" '^[a-z0-9*?.-]+$' || die "ALLOWED_FAMILIES 不合法: $p"; done
   for t in $INSTANCE_TYPES; do
-    case "$t" in g*|p*|trn*|inf*|dl*) ;; *) case " $fams " in *" ${t%%.*}.* "*) ;; *) fams="$fams ${t%%.*}.*" ;; esac ;; esac
+    matches "$t" '^[a-z0-9-]+\.[a-z0-9-]+$' || die "INSTANCE_TYPES 里有不合法的机型名: $t"
+    hit=0
+    for p in $fams; do
+      # shellcheck disable=SC2254  # $p 就是要当通配模式用
+      case "$t" in $p) hit=1 ;; esac
+    done
+    [ "$hit" = 0 ] || continue
+    # 自己填过放行清单的只补这一个机型，不扩大到整个系列
+    if [ -n "${ALLOWED_FAMILIES:-}" ]; then add="$t"; else add="${t%%.*}.*"; fi
+    fams="$fams $add"
   done
   set +f
-  ALLOWED_FAMILIES="$fams"
+  ALLOWED_FAMILIES="${fams# }"
+  # 实例
+  ROOT_VOLUME_GB="${ROOT_VOLUME_GB:-300}"; int_range ROOT_VOLUME_GB "$ROOT_VOLUME_GB" 8 16384
+  ROOT_VOLUME_TYPE="${ROOT_VOLUME_TYPE:-gp3}"
+  case "$ROOT_VOLUME_TYPE" in gp3|gp2|io1|io2) ;; *) die "ROOT_VOLUME_TYPE 只能是 gp3、gp2、io1、io2: $ROOT_VOLUME_TYPE" ;; esac
+  ROOT_VOLUME_IOPS="${ROOT_VOLUME_IOPS:-}"; int_range ROOT_VOLUME_IOPS "$ROOT_VOLUME_IOPS" 100 256000
+  ROOT_VOLUME_THROUGHPUT="${ROOT_VOLUME_THROUGHPUT:-}"; int_range ROOT_VOLUME_THROUGHPUT "$ROOT_VOLUME_THROUGHPUT" 125 2000
+  case "$ROOT_VOLUME_TYPE" in io*) [ -n "$ROOT_VOLUME_IOPS" ] || die "$ROOT_VOLUME_TYPE 要同时填 ROOT_VOLUME_IOPS" ;; esac
+  [ -z "$ROOT_VOLUME_THROUGHPUT" ] || [ "$ROOT_VOLUME_TYPE" = gp3 ] || die "ROOT_VOLUME_THROUGHPUT 只用于 gp3"
+  EBS_KMS_KEY_ALIAS="${EBS_KMS_KEY_ALIAS:-}"
+  if [ -n "$EBS_KMS_KEY_ALIAS" ]; then
+    matches "$EBS_KMS_KEY_ALIAS" '^alias/[A-Za-z0-9/_-]+$' || die "EBS_KMS_KEY_ALIAS 要写成 alias/名称: $EBS_KMS_KEY_ALIAS"
+    case "$EBS_KMS_KEY_ALIAS" in alias/aws/*) die "用 AWS 托管密钥时不用填 EBS_KMS_KEY_ALIAS" ;; esac
+  fi
+  USER_DATA_FILE="${USER_DATA_FILE:-}"
+  [ -z "$USER_DATA_FILE" ] || [ -f "$USER_DATA_FILE" ] || die "找不到 USER_DATA_FILE: $USER_DATA_FILE"
+  INSTANCE_PROFILE_ROLE="${INSTANCE_PROFILE_ROLE:-}"
+  [ -z "$INSTANCE_PROFILE_ROLE" ] || matches "$INSTANCE_PROFILE_ROLE" '^[A-Za-z0-9+=,.@_-]{1,64}$' \
+    || die "INSTANCE_PROFILE_ROLE 填角色名，不是 ARN: $INSTANCE_PROFILE_ROLE"
+  # 治理
+  PERMISSIONS_BOUNDARY="${PERMISSIONS_BOUNDARY:-}"
+  [ -z "$PERMISSIONS_BOUNDARY" ] || matches "$PERMISSIONS_BOUNDARY" "^arn:aws:iam::($ACCOUNT_ID|aws):policy/[A-Za-z0-9+=,.@_/-]+\$" \
+    || die "PERMISSIONS_BOUNDARY 要填本账号或 AWS 托管策略的 ARN: $PERMISSIONS_BOUNDARY"
+  LOG_RETENTION_DAYS="${LOG_RETENTION_DAYS:-30}"
+  case "$LOG_RETENTION_DAYS" in
+    1|3|5|7|14|30|60|90|120|150|180|365|400|545|731|1096|1827|2192|2557|2922|3288|3653) ;;
+    *) die "LOG_RETENTION_DAYS 不是 CloudWatch Logs 支持的天数: $LOG_RETENTION_DAYS" ;;
+  esac
+  NOTIFY_TOPIC_ARNS="${NOTIFY_TOPIC_ARNS:-}"; NOTIFY_TOPIC_ARNS="${NOTIFY_TOPIC_ARNS//,/ }"
+  set -f
+  for t in $NOTIFY_TOPIC_ARNS; do
+    matches "$t" '^arn:aws:sns:[a-z0-9-]+:[0-9]{12}:[A-Za-z0-9_*-]+$' || die "NOTIFY_TOPIC_ARNS 不是 SNS 主题 ARN: $t"
+  done
+  set +f
+  parse_tags
+  # 控制台默认值：填了就以配置为准，每次部署写入；不填就保留控制台里的值
+  int_range POLL_INTERVAL_SECONDS "${POLL_INTERVAL_SECONDS:-}" 5 600
+  int_range MAX_COUNT_PER_TYPE "${MAX_COUNT_PER_TYPE:-}" 1 64
+  int_range DEFAULT_EXPIRE_HOURS "${DEFAULT_EXPIRE_HOURS:-}" 0 720
+  [ -z "${IDLE_DETECTION:-}" ] || IDLE_DETECTION=$(yes_no IDLE_DETECTION "$IDLE_DETECTION" yes)
+  int_range IDLE_THRESHOLD_PERCENT "${IDLE_THRESHOLD_PERCENT:-}" 1 99
+  int_range IDLE_MINUTES "${IDLE_MINUTES:-}" 5 10080
 }
+
+parse_tags() { # EXTRA_TAGS="team=ai,cost-center=1234" → EXTRA_TAGS_JSON
+  EXTRA_TAGS_JSON=$(jq -nce --arg t "${EXTRA_TAGS:-}" '
+    def trim: sub("^\\s+"; "") | sub("\\s+$"; "");
+    [$t | split(",")[] | trim | select(length > 0) | . as $pair | index("=") as $i
+      | if $i == null then error("no =") else {key: ($pair[:$i] | trim), value: ($pair[$i + 1:] | trim)} end]
+    | if length > 40 or any(.[];
+          (.key | test("^[\\p{L}\\p{N} _.:/=+@-]{1,128}$") | not) or (.value | test("^[\\p{L}\\p{N} _.:/=+@-]{0,256}$") | not)
+          or (.key | test("^(aws:|gpu-hunter)"; "i")) or .key == "app" or .key == "Name")
+      then error("bad tag") else from_entries end' 2>/dev/null) ||
+    die "EXTRA_TAGS 写成 键=值,键=值（最多 40 个；键不能以 aws: 或 gpu-hunter 开头，不能用 app、Name）: ${EXTRA_TAGS:-}"
+}
+
 families_json() { printf '%s\n' "$ALLOWED_FAMILIES" | tr ' ' '\n' | grep . | jq -R . | jq -sc .; }
+allowed_topics_json() { # 通知只能发到平台自己的主题和 NOTIFY_TOPIC_ARNS 里列出的主题
+  jq -nc --arg own "arn:aws:sns:$CONTROL_REGION:$ACCOUNT_ID:gpu-hunter-*" --arg more "$NOTIFY_TOPIC_ARNS" \
+    '[$own] + ($more | split(" ") | map(select(length > 0)))'
+}
 
 check_account() { # 凭证和配置的账号不一致时立即停止
   local who
@@ -108,13 +205,17 @@ check_account() { # 凭证和配置的账号不一致时立即停止
   if [ "$APPLY" -ne 1 ]; then log "演练模式：只查询，不修改。确认无误后加 --apply。"; fi
 }
 
-# 堡垒机来源网段：单个 IP 补 /32；不接受 0.0.0.0/0
-bastion_cidr() {
-  local value="${BASTION_CIDR:-}"
-  [ -n "$value" ] || return 0
-  case "$value" in */*) ;; *) value="$value/32" ;; esac
-  grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}/([1-9]|[12][0-9]|3[0-2])$' <<<"$value" || die "BASTION_CIDR 不是合法的 IPv4 网段: ${BASTION_CIDR}"
-  echo "$value"
+# 堡垒机来源网段，可以写多个（空格或逗号分隔）：单个 IP 补 /32；前缀短于 /8 的不接受
+bastion_cidrs() {
+  local value list="${BASTION_CIDR:-}"
+  set -f
+  for value in ${list//,/ }; do
+    case "$value" in */*) ;; *) value="$value/32" ;; esac
+    grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}/([89]|[12][0-9]|3[0-2])$' <<<"$value" ||
+      die "BASTION_CIDR 不是合法的 IPv4 网段（前缀 /8 到 /32）: $value"
+    echo "$value"
+  done
+  set +f
 }
 
 # ---------- 小工具 ----------
@@ -141,7 +242,17 @@ retry() { # IAM 角色刚建好时要等一会儿才能用
   done
   return 1
 }
-tags_spec() { echo "ResourceType=$1,Tags=[{Key=app,Value=$APP},{Key=Name,Value=$2}]"; }
+tag_list() { # tag_list [Name] → [{"Key","Value"}]：app 标签、可选的 Name、EXTRA_TAGS
+  jq -nc --arg app "$APP" --arg name "${1:-}" --argjson extra "$EXTRA_TAGS_JSON" \
+    '[{Key:"app",Value:$app}] + (if $name == "" then [] else [{Key:"Name",Value:$name}] end)
+     + [$extra | to_entries[] | {Key:.key, Value:.value}]'
+}
+tag_map() { tag_list | jq -c 'map({(.Key): .Value}) | add'; }
+tags_spec() { tag_list "$2" | jq -c --arg t "$1" '[{ResourceType:$t, Tags:.}]'; }
+private_subnets() { # 区域 VPC → 实例用的子网（JSON 数组），不含放 NAT 的公有子网
+  aws ec2 describe-subnets --region "$1" --filters "Name=vpc-id,Values=$2" --output json |
+    jq -c '[.Subnets[] | select(any(.Tags[]?; .Key == "gpu-hunter:tier" and .Value == "public") | not)]'
+}
 
 # 普通 JSON 对象 → DynamoDB 属性值格式
 to_ddb() {
@@ -206,20 +317,23 @@ print_network() {
     (
       vpc=$(first aws ec2 describe-vpcs --region "$r" --filters "Name=tag:app,Values=$APP" "Name=cidr,Values=$(region_net "$r").0/26" --query 'Vpcs[0].VpcId' --output text)
       [ -n "$vpc" ] || exit 0
-      cidrs=$(aws ec2 describe-vpcs --region "$r" --vpc-ids "$vpc" --query "Vpcs[0].CidrBlockAssociationSet[?CidrBlockState.State=='associated'].CidrBlock" --output text | tr '\t' ',')
-      rtb=$(first aws ec2 describe-route-tables --region "$r" --filters "Name=vpc-id,Values=$vpc" "Name=tag:app,Values=$APP" --query 'RouteTables[0].RouteTableId' --output text)
+      # 公有子网的网段不用配到堡垒机的路由里
+      cidrs=$(aws ec2 describe-vpcs --region "$r" --vpc-ids "$vpc" --query "Vpcs[0].CidrBlockAssociationSet[?CidrBlockState.State=='associated'].CidrBlock" --output text |
+        tr '\t' '\n' | grep -vxF "$(region_net "$r").128/28" | paste -sd, -)
+      rtb=$(first aws ec2 describe-route-tables --region "$r" --filters "Name=vpc-id,Values=$vpc" "Name=tag:Name,Values=gpu-hunter" --query 'RouteTables[0].RouteTableId' --output text)
       sg=$(first aws ec2 describe-security-groups --region "$r" --filters "Name=vpc-id,Values=$vpc" "Name=group-name,Values=gpu-hunter-access" --query 'SecurityGroups[0].GroupId' --output text)
-      printf '%s\t%s\t%s\t%s\t%s\n' "$r" "$vpc" "$cidrs" "$rtb" "$sg" >"$tmp/$r"
+      nat=$(first aws ec2 describe-nat-gateways --region "$r" --filter "Name=vpc-id,Values=$vpc" "Name=state,Values=available" --query 'NatGateways[0].NatGatewayAddresses[0].PublicIp' --output text)
+      printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$r" "$vpc" "$cidrs" "$rtb" "$sg" "${nat:--}" >"$tmp/$r"
     ) &
   done
   wait
-  printf 'region\tvpc_id\tcidr\troute_table_id\tsecurity_group_id\n' >"$out"
+  printf 'region\tvpc_id\tcidr\troute_table_id\tsecurity_group_id\tnat_public_ip\n' >"$out"
   for r in $TARGET_REGIONS; do [ -f "$tmp/$r" ] && cat "$tmp/$r" >>"$out"; done
   rm -rf "$tmp"
   [ "$(wc -l <"$out")" -gt 1 ] || return 0
   log ""
   log "各区域网络（配 peering 用，已存到 ${out}）："
-  awk -F'\t' '{printf "  %-15s %-22s %-32s %-22s %s\n", $1, $2, $3, $4, $5}' "$out" >&2
+  awk -F'\t' '{printf "  %-15s %-22s %-32s %-22s %-22s %s\n", $1, $2, $3, $4, $5, $6}' "$out" >&2
 }
 
 # ---------- Lambda ----------
@@ -247,7 +361,7 @@ put_lambda() { # put_lambda 区域 函数名 zip 角色ARN 环境变量JSON 超�
     if [ "$APPLY" -ne 1 ]; then plan "创建 Lambda $name"; return 0; fi
     retry aws lambda create-function --region "$region" --function-name "$name" --runtime python3.13 \
       --handler handler.handler --role "$role" --environment "$env" --timeout "$timeout" --memory-size "$memory" \
-      --zip-file "fileb://$zip" --tags "app=$APP" >/dev/null
+      --zip-file "fileb://$zip" --tags "$(tag_map)" >/dev/null
     aws lambda wait function-active-v2 --region "$region" --function-name "$name"
     did "创建 Lambda $name"
   fi
@@ -255,6 +369,6 @@ put_lambda() { # put_lambda 区域 函数名 zip 角色ARN 环境变量JSON 超�
 
 log_retention() { # log_retention 区域 函数名
   [ "$APPLY" -eq 1 ] || return 0
-  allow_duplicate aws logs create-log-group --region "$1" --log-group-name "/aws/lambda/$2"
-  aws logs put-retention-policy --region "$1" --log-group-name "/aws/lambda/$2" --retention-in-days 30
+  allow_duplicate aws logs create-log-group --region "$1" --log-group-name "/aws/lambda/$2" --tags "$(tag_map)"
+  aws logs put-retention-policy --region "$1" --log-group-name "/aws/lambda/$2" --retention-in-days "$LOG_RETENTION_DAYS"
 }

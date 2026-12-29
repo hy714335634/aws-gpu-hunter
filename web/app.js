@@ -193,7 +193,12 @@
 
   /* ---------- 节点交接信息 ---------- */
   var bastion = { host: "", user: "ec2-user" };
-  function sshCmd(n) { return "ssh " + (bastion.host ? "-J " + bastion.user + "@" + bastion.host + " " : "") + (n.ssh_user || "ubuntu") + "@" + n.private_ip; }
+  function sshCmd(n) { // 这条命令会被粘到终端里执行，不合法的值不拼进去
+    function safe(v, re, other) { return re.test(String(v || "")) ? v : other; }
+    var host = safe(bastion.host, /^[A-Za-z0-9.\-]+$/, "");
+    return "ssh " + (host ? "-J " + safe(bastion.user, /^[a-z_][a-z0-9_-]*$/, "ec2-user") + "@" + host + " " : "") +
+      safe(n.ssh_user, /^[a-z_][a-z0-9_-]*$/, "ubuntu") + "@" + safe(n.private_ip, /^[0-9.]+$/, "<私网IP>");
+  }
   function handoff(n) {
     return ["【GPU 节点】" + n.instance_type + " · " + n.region + "（" + n.az + "）" + (n.gpu ? " · " + n.gpu : ""),
       "实例 ID: " + n.instance_id, "私网 IP: " + n.private_ip, "用户名: " + n.ssh_user, "密钥对: " + (n.key_name || "—"),
@@ -1019,7 +1024,9 @@
     drawer(region + " · " + t.name, skeleton());
     api("GET", "templates/" + region + "/" + t.id).then(function (d) {
       var selected = d.selected.id === t.id ? d.selected.version : "";
-      drawer(region + " · " + t.name, d.versions.map(function (v) {
+      var subnets = h("p", { class: "hint" }, "启动模板不指定子网。启动实例时，在支持该机型的可用区中依次尝试以下私有子网：" +
+        (d.subnets.map(function (s) { return (s.az_name || s.az_id) + " " + s.subnet_id; }).join("，") || "未部署") + "。");
+      drawer(region + " · " + t.name, [subnets].concat(d.versions.map(function (v) {
         var x = v.data, image = v.image || {};
         return h("section", { class: "panel" }, h("header", {}, h("h2", {}, "版本 " + v.version), v.default ? chip("ok", "默认") : null, selected === String(v.version) || (selected === "$Default" && v.default) || (selected === "$Latest" && v.version === t.latest_version) ? chip("run", "申请使用中") : null,
           v.default ? null : btn("设为默认", function (e) { act(e.currentTarget, api("POST", "templates/" + region + "/" + t.id + "/default", { version: v.version }), function () { toast("v" + v.version + " 已设为默认"); $("drawer").close(); refreshNow(); }); }, "small"),
@@ -1031,7 +1038,7 @@
             h("dt", {}, "实例角色"), h("dd", {}, x.instance_profile || "无"), h("dt", {}, "GPU 闲置探针"), h("dd", {}, x.gpu_probe ? "启动时安装" : "不安装（闲置检测没有数据）"),
             h("dt", {}, "容量预留偏好"), h("dd", {}, x.reservation_preference === "none" ? "none（运行中可以给单台建定向预留）" : x.reservation_preference === "open" ? "open（只能建开放匹配预留）" : "指定了预留"), h("dt", {}, "创建"), h("dd", {}, (v.created_at ? new Date(v.created_at).toLocaleString("zh-CN", { hour12: false }) : "") + " " + (v.created_by || "").split("/").pop())),
             x.user_data ? h("pre", {}, x.user_data) : null));
-      }));
+      })));
     }).catch(fail);
   }
   function editVersion(region, t, v, d) {
@@ -1159,7 +1166,7 @@
               list.map(function (t) {
                 return h("label", {}, h("input", { type: "radio", name: "topic", value: t.arn, checked: t.arn === chosen, onchange: function () { chosen = t.arn; } }), h("span", {}, t.name, h("span", { class: "sub mono" }, t.arn)),
                   h("small", {}, t.subscriptions == null ? "" : t.subscriptions ? t.subscriptions + " 个订阅" : "没有已确认的订阅"));
-              })), list.length ? null : h("p", { class: "hint" }, "这个区域没有标准主题。在 SNS 控制台建一个并订阅邮箱，然后回来刷新。"));
+              })), h("p", { class: "hint" }, (list.length ? "" : "这个区域没有可用的主题。") + "平台只能发到名称以 gpu-hunter- 开头的主题和 config.env 里 NOTIFY_TOPIC_ARNS 列出的主题。"));
           }).catch(function (e) { fill(topics, h("div", { class: "alert error" }, e.message)); });
         }
         var events = [["acquired", "实例开通"], ["satisfied", "任务满足"], ["problem", "配额或配置问题"], ["node", "节点被终止或停止"], ["longrun", "长时间运行提醒"], ["digest", "每日汇总"], ["idle", "GPU 闲置"], ["reservation", "容量预留结果和空置"]];

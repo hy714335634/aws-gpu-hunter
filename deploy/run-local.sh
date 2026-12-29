@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 在本机运行控制台。启动后打开打印出的地址；AWS profile 可以在页面里选。
-# 运行者的身份要能读写状态表、列出 SNS 主题，并能扮演 gpu-hunter-control（管理员身份即可；
-# 其他角色写进 CONSOLE_OPERATOR_ARNS 后重跑 01-iam.sh）。
+# 控制台先扮演 gpu-hunter-operator-role，再经它扮演 gpu-hunter-console-control，不直接用您自己的权限操作资源。
+# 您的 IAM 角色（或用户）要写进 config.env 的 CONSOLE_OPERATOR_ARNS（管理员也一样），改过后重跑 01-iam.sh --apply。
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(dirname "$DIR")"
@@ -25,6 +25,7 @@ if [ -f "$CONFIG" ]; then
   PORT="${PORT:-${CONSOLE_PORT:-}}"
 fi
 export TABLE_REGION="${CONTROL_REGION:-${TABLE_REGION:-us-east-1}}"
+export GPU_HUNTER_ACCOUNT="${ACCOUNT_ID:-}"
 VENV="${VENV:-$ROOT/.venv}"
 if ! "$VENV/bin/python" -c 'import boto3' >/dev/null 2>&1; then
   command -v python3 >/dev/null || { echo "需要 python3" >&2; exit 1; }

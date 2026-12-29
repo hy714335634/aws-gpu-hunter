@@ -26,7 +26,7 @@ G7e、G7 等新型 GPU 实例的按需容量，经常在所选区域申请失败
 | 通知 | SNS 邮件和群机器人（飞书、企业微信、钉钉、Slack） |
 | 配额 | 在控制台查看和申请 vCPU 配额 |
 | 配置导入导出 | JSON 格式，导入前显示差异 |
-| 默认私有 | 不分配公网 IP，不创建长期访问密钥，IAM 权限限定到平台资源 |
+| 默认私有 | 实例在私有子网、不分配公网 IP，可选 NAT 出网；IAM 按最小权限划分，不创建访问密钥 |
 
 ## 界面
 
@@ -75,13 +75,14 @@ python3 tests/local_sim.py      # 打开 http://127.0.0.1:8765/#key=demo
 ```bash
 git clone https://github.com/hy714335634/aws-gpu-hunter.git
 cd aws-gpu-hunter
-cp deploy/config.env.example deploy/config.env    # 填写 ACCOUNT_ID 和 PUBLIC_KEY
+cp deploy/config.env.example deploy/config.env    # 填写 ACCOUNT_ID、PUBLIC_KEY 和 CONSOLE_OPERATOR_ARNS（您的 IAM 角色）
 ./prepare-regions.sh check --account <账号ID>       # 区域状态和 GPU 配额
 ./deploy/deploy.sh                                 # 演练，只列出将创建的资源
 ./deploy/deploy.sh --apply
 ```
 
-部署后配置堡垒机 VPC 到各区域 VPC 的 peering，启动控制台，并在“设置 → 导入和导出配置”中导入
+部署后配置堡垒机 VPC 到各区域 VPC 的 peering，启动控制台（本机运行时，您的 IAM 角色要写在 `CONSOLE_OPERATOR_ARNS` 中，
+管理员也一样），并在“设置 → 导入和导出配置”中导入
 [`configs/g7e-g7-global.json`](configs/g7e-g7-global.json)。完整步骤见[部署指南](docs/deployment.zh-CN.md)。
 
 ### 用 AI 助手部署
@@ -97,10 +98,40 @@ cp deploy/config.env.example deploy/config.env    # 填写 ACCOUNT_ID 和 PUBLIC
 |---|---|---|
 | `INSTANCE_TYPES` | `g7e.48xlarge g7.48xlarge` | 初始化时加入目录的机型 |
 | `REGIONS` | 账号中已启用的全部支持区域 | 部署区域 |
-| `VPC_CIDR` | `10.200.0.0/18` | 各区域 VPC 从这个 /18 中划分，不能与堡垒机 VPC 重叠 |
 | `CONTROL_REGION` | `us-east-1` | 状态表、控制器和通知主题所在区域 |
-| `BASTION_CIDR` | 空 | 允许 SSH 访问 GPU 实例的唯一来源 |
-| `NOTIFY_EMAILS` | 空 | 订阅通知的邮箱 |
+| `VPC_CIDR` | `10.200.0.0/18` | 各区域 VPC 从这个 /18 中划分，不能与堡垒机 VPC 重叠 |
+| `NAT_GATEWAY` | `no` | `yes` 时每个区域建公有子网和 NAT 网关，私有子网经它出网（按小时计费） |
+| `BASTION_CIDR`、`BASTION_PORTS` | 空、`22` | 允许访问 GPU 实例的来源和端口 |
+| `ROOT_VOLUME_GB`、`_TYPE`、`_IOPS`、`_THROUGHPUT` | `300`、`gp3` | 根盘 |
+| `EBS_KMS_KEY_ALIAS` | 空 | 根盘加密使用您自己的 KMS 密钥 |
+| `USER_DATA_FILE` | 空 | 每台实例启动时执行的脚本 |
+| `INSTANCE_PROFILE_ROLE` | 空 | 挂到 GPU 实例上的 IAM 角色 |
+| `ALLOWED_FAMILIES` | `INSTANCE_TYPES` 用到的系列 | IAM 允许申请和预留的机型 |
+| `PERMISSIONS_BOUNDARY` | 空 | 所有角色的权限边界 |
+| `EXTRA_TAGS` | 空 | 加到新建资源和实例上的标签，用于分账 |
+| `LOG_RETENTION_DAYS` | `30` | CloudWatch Logs 保留天数 |
+| `NOTIFY_EMAILS`、`NOTIFY_TOPIC_ARNS` | 空 | 订阅邮箱；平台还可以发布到的 SNS 主题 |
+| `POLL_INTERVAL_SECONDS`、`MAX_COUNT_PER_TYPE`、`DEFAULT_EXPIRE_HOURS` | `30`、`8`、`0` | 任务默认值 |
+| `IDLE_DETECTION`、`IDLE_THRESHOLD_PERCENT`、`IDLE_MINUTES` | `yes`、`5`、`60` | GPU 闲置提醒 |
+| `CONSOLE_OPERATOR_ARNS` | 空 | 可以在本机运行控制台的 IAM 角色或用户 |
+
+根盘、密钥、启动脚本和实例角色写进首次部署时创建的启动模板，之后在控制台修改。全部配置项见
+[`deploy/config.env.example`](deploy/config.env.example)。
+
+## 安全
+
+- 每个组件有独立的 IAM 角色，运行时不使用部署者的权限。
+- 实例申请函数只能按 `ALLOWED_FAMILIES` 放行的机型，使用本平台的私有子网、安全组和启动模板启动实例，镜像限 Amazon 的，或本账号
+  打了 `app=gpu-hunter` 标签的，不能带公网 IP，不能使用 IMDSv1，也不能改平台的全局设置、机型目录和操作记录。
+- EC2 权限分两个角色。控制器能建和取消容量预留（放行机型，每个 1 台），不能终止实例或改启动模板；控制台能释放实例、改本平台
+  的启动模板、申请 EC2 vCPU 配额，不能建预留。
+- 通知只能发到 `gpu-hunter-*` 主题和 `NOTIFY_TOPIC_ARNS`。控制台的实例角色即使挂了 SSM 代理策略，也只能读自己的访问令牌参数。
+- GPU 实例不分配公网 IP，只接受 `BASTION_CIDR` 和同组实例的流量，要求 IMDSv2，根盘加密。不开 NAT 时不建互联网网关；
+  开 NAT 后实例可以访问任意公网地址。S3 网关端点没有访问策略，不开 NAT 时实例也能访问同区域的任意 S3 桶。
+- 本机控制台扮演 `gpu-hunter-operator-role`，不直接使用您个人的权限。
+- 能使用控制台的人可以在新实例上执行代码（启动脚本）、使用 `INSTANCE_PROFILE_ROLE` 的权限，并在配额范围内启动实例。
+  操作记录里的操作人由使用者自己填写。
+- 部署脚本要创建 IAM 角色和 VPC，需要管理员级别的凭证。
 
 ## 容量预留类型
 
@@ -112,16 +143,22 @@ cp deploy/config.env.example deploy/config.env    # 填写 ACCOUNT_ID 和 PUBLIC
 - 平台本身：空闲时约每月 1 美元；在提供 G7e 或 G7 的 17 个区域同时申请时约每天 5 美元（估算，默认 30 秒间隔）。
 - GPU 实例：按需价格，从启动到释放，例如 us-east-1 的 `g7e.48xlarge` 每小时 33.14 美元（2026 年 12 月）。
 - 容量预留：取消或到期前按按需价格计费，与是否有实例占用无关。
+- NAT 网关（仅 `NAT_GATEWAY=yes`）：us-east-1 每小时 0.045 美元，公网 IPv4 另 0.005 美元，即每个区域每月约 37 美元，
+  另按流量 0.045 美元/GB；东京每小时和每 GB 均为 0.062 美元。同区域访问 S3 仍走免费的网关端点。
 
 ## 当前状态与限制
 
 2026 年 12 月在真实账号用 t3 机型验证：23 个区域部署和无残留拆除；一个任务在 8 个区域开通 8 台，用时 20 秒，数量未超出；
 按实例创建容量预留；GPU 闲置检测（使用替代的 `nvidia-smi`）。
 
+`NAT_GATEWAY` 等后续新增的配置项和收紧后的 IAM 策略，经过单元测试、本地 AWS 模拟器上的脚本全流程、IAM Access Analyzer
+和策略模拟器验证，尚未在真实账号部署。
+
 尚未验证真实的 G7e、G7 容量申请、GPU 读数和预留。平台不能创造容量，获取速度取决于 AWS 实际可用容量。
 
 限制：多个区域同时有容量时按区域字母序先到先得，不比较价格和权重，可用单价上限控制；单账号部署；不自动终止实例；
-不包含 me-central-1 和 me-south-1；界面和脚本输出为中文。
+不包含 me-central-1 和 me-south-1；界面和脚本输出为中文；开 NAT 时每个区域只有一个 NAT 网关，它所在可用区故障时整个区域的
+实例无法出网，其他可用区经它出网的流量按跨可用区计费。
 
 ## 拆除
 
@@ -130,7 +167,8 @@ cp deploy/config.env.example deploy/config.env    # 填写 ACCOUNT_ID 和 PUBLIC
 ./deploy/destroy.sh --apply
 ```
 
-有实例在运行时拒绝执行（加 `--terminate-instances` 除外），保留仍有 peering 的 VPC，删除状态表前先备份。
+有实例在运行时拒绝执行（加 `--terminate-instances` 除外），保留仍有 peering 的 VPC（其中的 NAT 网关、弹性 IP 和互联网网关照样删除），
+删除状态表前先备份。
 
 ## 开发和贡献
 

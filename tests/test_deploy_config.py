@@ -1,7 +1,11 @@
-"""deploy/lib.sh 读配置：网段、控制面区域和区域列表。"""
+"""deploy 脚本：读配置（网段、区域、可选项），以及 01-iam.sh 生成的角色权限。"""
+import json
+import os
 import pathlib
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -12,15 +16,34 @@ CONFIG_FILE="{config}"
 load_config
 printf '%s|%s|%s|%s\n' "$CONTROL_REGION" "$VPC_CIDR" "$REGIONS" "$(region_net af-south-1)"
 '''
+OPTIONS = r'''
+. "{lib}"
+CONFIG_FILE="{config}"
+load_config
+printf '%s|%s|%s|%s|%s' "$NAT_GATEWAY" "$ALLOWED_FAMILIES" "$(bastion_cidrs | tr '\n' ' ')" "$BASTION_PORTS" "$EXTRA_TAGS_JSON"
+'''
+# 假的 aws 命令：角色和实例配置文件都当作不存在，记下写入的权限策略
+AWS_STUB = r'''#!/bin/bash
+case "$1 $2" in
+  "sts get-caller-identity") echo 222222222222 ;;
+  "iam get-role"|"iam get-instance-profile") exit 254 ;;
+  "iam put-role-policy")
+    while [ $# -gt 0 ]; do
+      case "$1" in --role-name) name="$2" ;; --policy-document) document="$2" ;; esac
+      shift
+    done
+    printf '%s' "$document" >"$POLICY_DIR/$name.json" ;;
+esac
+'''
 
 
 @unittest.skipUnless(shutil.which("bash"), "needs bash")
 class DeployConfigTest(unittest.TestCase):
-    def load(self, extra="", base="ACCOUNT_ID=222222222222\n"):
+    def load(self, extra="", base="ACCOUNT_ID=222222222222\n", template=SCRIPT):
         with tempfile.TemporaryDirectory() as tmp:
             config = pathlib.Path(tmp) / "config.env"
             config.write_text(base + extra, encoding="utf-8")
-            script = SCRIPT.format(lib=ROOT / "deploy" / "lib.sh", config=config)
+            script = template.format(lib=ROOT / "deploy" / "lib.sh", config=config)
             return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
 
     def test_example_file_uses_neutral_defaults(self):
@@ -33,12 +56,153 @@ class DeployConfigTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(out.stdout.strip(), "eu-west-1|172.20.64.0/18|us-east-1 us-west-2|172.20.103")
 
+    def options(self, extra=""):
+        out = self.load(extra, template=OPTIONS)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return out.stdout.split("|")
+
+    @unittest.skipUnless(shutil.which("jq"), "needs jq")
+    def test_optional_settings(self):
+        self.assertEqual(self.options(), ["no", "g7e.* g7.*", "", "22", "{}"])
+        nat, families, cidrs, ports, tags = self.options(
+            'INSTANCE_TYPES="g7e.48xlarge,t3.micro"\nNAT_GATEWAY=YES\nBASTION_CIDR="10.1.0.5,10.2.0.0/24"\n'
+            'BASTION_PORTS="22 8888"\nEXTRA_TAGS="team=ai, env = 生产,note=a=b"\n')
+        self.assertEqual((nat, families, cidrs, ports), ("yes", "g7e.* t3.*", "10.1.0.5/32 10.2.0.0/24 ", "22 8888"))
+        self.assertEqual(json.loads(tags), {"team": "ai", "env": "生产", "note": "a=b"})
+        # 自己填的放行清单只补缺的那个机型，不扩大到整个系列
+        self.assertEqual(self.options('ALLOWED_FAMILIES="g7e.*"\n')[1], "g7e.* g7.48xlarge")
+
+    @unittest.skipUnless(shutil.which("jq"), "needs jq")
+    def test_rejects_bad_options(self):
+        for extra in ("NAT_GATEWAY=maybe", 'EXTRA_TAGS="app=x"', 'EXTRA_TAGS="aws:x=1"', "EXTRA_TAGS=novalue",
+                      "BASTION_CIDR=0.0.0.0/0", "BASTION_PORTS=70000", "ROOT_VOLUME_TYPE=io2", "VPC_CIDR=10.0.0.0/18",
+                      "VPC_CIDR=172.31.0.0/18", "LOG_RETENTION_DAYS=45", "IDLE_MINUTES=1", "EBS_KMS_KEY_ALIAS=alias/aws/ebs",
+                      "INSTANCE_PROFILE_ROLE=arn:aws:iam::222222222222:role/x", "NOTIFY_TOPIC_ARNS=my-topic",
+                      "PERMISSIONS_BOUNDARY=arn:aws:iam::333333333333:policy/x", "USER_DATA_FILE=/no/such/file"):
+            out = self.load(extra + "\n", template=OPTIONS)
+            self.assertNotEqual(out.returncode, 0, extra)
+            self.assertIn("错误", out.stderr, extra)
+
     def test_rejects_bad_ranges_and_regions(self):
         for extra in ("VPC_CIDR=10.200.32.0/18\n", "VPC_CIDR=10.0.0.0/16\n", "VPC_CIDR=8.8.0.0/18\n",
                       "CONTROL_REGION=mars-1\n"):
             out = self.load(extra)
             self.assertNotEqual(out.returncode, 0, extra)
             self.assertIn("错误", out.stderr, extra)
+
+
+@unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "needs bash and jq")
+class RolePolicyTest(unittest.TestCase):
+    """按最小权限检查 01-iam.sh 实际生成的策略。"""
+
+    @classmethod
+    def setUpClass(cls):
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = pathlib.Path(tmp) / "aws"
+            stub.write_text(AWS_STUB, encoding="utf-8")
+            stub.chmod(0o755)
+            config = pathlib.Path(tmp) / "config.env"
+            config.write_text('ACCOUNT_ID=222222222222\nINSTANCE_PROFILE_ROLE=gpu-app\nEBS_KMS_KEY_ALIAS=alias/gpu-ebs\n'
+                              'NOTIFY_TOPIC_ARNS=arn:aws:sns:us-east-1:222222222222:ops\n'
+                              'CONSOLE_OPERATOR_ARNS=arn:aws:iam::222222222222:role/ops\n', encoding="utf-8")
+            env = dict(os.environ, PATH=f"{tmp}{os.pathsep}{os.environ['PATH']}", POLICY_DIR=tmp)
+            out = subprocess.run(["bash", str(ROOT / "deploy" / "01-iam.sh"), "--config", str(config), "--apply"],
+                                 capture_output=True, text=True, timeout=60, env=env)
+            assert out.returncode == 0, out.stderr
+            cls.roles = {f.stem: json.loads(f.read_text(encoding="utf-8"))["Statement"]
+                         for f in pathlib.Path(tmp).glob("gpu-hunter-*.json")}
+
+    def actions(self, role, effect="Allow"):
+        return {a for s in self.roles[role] if s["Effect"] == effect
+                for a in ([s["Action"]] if isinstance(s["Action"], str) else s["Action"])}
+
+    def statements(self, role, action, effect="Allow"):
+        found = [s for s in self.roles[role] if s["Effect"] == effect
+                 and action in ([s["Action"]] if isinstance(s["Action"], str) else s["Action"])]
+        self.assertTrue(found, (role, action, effect))
+        return found
+
+    def test_no_role_gets_service_wide_actions(self):
+        self.assertEqual(sorted(self.roles), [
+            "gpu-hunter-console-control", "gpu-hunter-console-role", "gpu-hunter-control", "gpu-hunter-controller-role",
+            "gpu-hunter-operator-role", "gpu-hunter-scheduler-role", "gpu-hunter-sfn-role", "gpu-hunter-worker-role"])
+        for role, statements in self.roles.items():
+            for statement in statements:
+                actions = [statement["Action"]] if isinstance(statement["Action"], str) else statement["Action"]
+                for action in actions:
+                    self.assertFalse(action == "*" or action.endswith(":*"), (role, action))
+
+    def test_launcher_is_limited_to_our_private_network(self):
+        role = "gpu-hunter-worker-role"
+        instance = [s for s in self.statements(role, "ec2:RunInstances") if s["Sid"] == "Instance"][0]
+        self.assertEqual(instance["Condition"]["StringLike"]["ec2:InstanceType"], ["g7e.*", "g7.*"])
+        denied = {s["Sid"]: s["Condition"] for s in self.statements(role, "ec2:RunInstances", "Deny")}
+        self.assertEqual(sorted(denied), ["NeverInPublicSubnet", "NeverPublicIp", "NoOtherOwnSnapshots", "RequireImdsv2"])
+        images = {s["Sid"]: s["Condition"]["StringEquals"] for s in self.statements(role, "ec2:RunInstances")
+                  if s["Sid"].endswith("Images")}
+        self.assertEqual(images["OurTaggedImages"]["ec2:ResourceTag/app"], "gpu-hunter")
+        self.assertEqual(images["AmazonImages"], {"ec2:Owner": "amazon"})
+        keys = self.statements(role, "dynamodb:PutItem", "Deny")[0]["Condition"]["ForAnyValue:StringLike"]
+        self.assertEqual(keys["dynamodb:LeadingKeys"], ["SETTINGS", "TYPE#*", "AUDIT", "KICK"])
+        passed = self.statements(role, "iam:PassRole")[0]
+        self.assertEqual(passed["Resource"], "arn:aws:iam::222222222222:role/gpu-app")
+        key = self.statements(role, "kms:CreateGrant")[0]["Condition"]
+        self.assertEqual(key["ForAnyValue:StringEquals"]["kms:ResourceAliases"], "alias/gpu-ebs")
+        self.assertEqual(key["StringLike"]["kms:ViaService"], "ec2.*.amazonaws.com")
+        for forbidden in ("ec2:TerminateInstances", "ec2:CreateNatGateway", "iam:CreateRole"):
+            self.assertNotIn(forbidden, json.dumps(self.roles[role]))
+
+    def test_console_and_controller_get_different_ec2_rights(self):
+        console, controller = self.actions("gpu-hunter-console-control"), self.actions("gpu-hunter-control")
+        for action in ("ec2:CreateCapacityReservation", "ec2:CancelCapacityReservation", "states:StartExecution"):
+            self.assertNotIn(action, console)
+        for action in ("ec2:TerminateInstances", "ec2:CreateLaunchTemplateVersion", "iam:CreateServiceLinkedRole",
+                       "servicequotas:RequestServiceQuotaIncrease", "ssm:GetParameter"):
+            self.assertNotIn(action, controller)
+        operator = self.roles["gpu-hunter-operator-role"]
+        self.assertNotIn("api-token", json.dumps(operator))
+        self.assertNotIn("dynamodb:DeleteItem", self.actions("gpu-hunter-controller-role"))
+        for role in ("gpu-hunter-operator-role", "gpu-hunter-console-role", "gpu-hunter-controller-role"):
+            self.assertIn("dynamodb:DeleteItem", self.actions(role, "Deny"), role)   # 操作记录只许追加
+
+    def test_messages_parameters_reservations_and_quotas_are_scoped(self):
+        topics = ["arn:aws:sns:us-east-1:222222222222:gpu-hunter-*", "arn:aws:sns:us-east-1:222222222222:ops"]
+        self.assertEqual(self.statements("gpu-hunter-controller-role", "sns:Publish")[0]["Resource"], topics)
+        deny = self.statements("gpu-hunter-console-role", "ssm:GetParameter", "Deny")[0]
+        self.assertIn("arn:aws:ssm:us-east-1:222222222222:parameter/gpu-hunter/api-token", deny["NotResource"])
+        reserve = self.statements("gpu-hunter-control", "ec2:CreateCapacityReservation")[0]["Condition"]
+        self.assertEqual(reserve["StringLikeIfExists"]["ec2:InstanceType"], ["g7e.*", "g7.*"])
+        self.assertEqual(reserve["NumericLessThanEqualsIfExists"]["ec2:InstanceCount"], "1")
+        quotas = self.statements("gpu-hunter-console-control", "servicequotas:RequestServiceQuotaIncrease")[0]["Resource"]
+        sys.path.insert(0, str(ROOT / "tests"))
+        import fakes  # noqa: F401  把 src/common 放进路径
+        import catalog
+        self.assertEqual(sorted(r.rsplit("/", 1)[1] for r in quotas), sorted(c for c, _ in catalog.QUOTAS.values()))
+
+
+class ScriptTextTest(unittest.TestCase):
+    def test_variables_are_braced_before_non_ascii_text(self):
+        # macOS 的 bash 3.2 会把紧跟在 $name 后面的中文标点当成变量名的一部分，在 set -u 下直接报错
+        glued = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*(?=[^\x00-\x7f])")
+        found = [f"{path.name}:{number}" for path in [*sorted((ROOT / "deploy").glob("*.sh")), ROOT / "prepare-regions.sh"]
+                 for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+                 if not line.lstrip().startswith("#") and glued.search(line)]
+        self.assertEqual(found, [])
+
+
+class UserDataTest(unittest.TestCase):
+    def test_deploy_composes_user_data_like_the_console(self):
+        sys.path.insert(0, str(ROOT / "tests"))
+        import fakes  # noqa: F401
+        import templates
+        script = "#!/bin/bash\necho hi\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "boot.sh"
+            path.write_text(script, encoding="utf-8")
+            out = subprocess.run([sys.executable, str(ROOT / "src" / "common" / "userdata.py"), str(path)],
+                                 capture_output=True, text=True, timeout=30, check=True)
+        self.assertEqual(out.stdout, templates.compose_user_data(script, True))
+        self.assertEqual(templates.split_user_data(out.stdout), (script, True))
 
 
 if __name__ == "__main__":

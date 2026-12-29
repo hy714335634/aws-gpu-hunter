@@ -6,7 +6,8 @@
 
 | 位置 | 资源 |
 |---|---|
-| 各区域 | VPC、子网、路由表、安全组、S3 网关端点、密钥对、启动模板、实例申请 Lambda 和 Step Functions 轮询（仅在有任务时运行） |
+| 各区域 | VPC、每个可用区一个私有子网、路由表、安全组、S3 网关端点、密钥对、启动模板、实例申请 Lambda 和 Step Functions 轮询（仅在有任务时运行） |
+| 各区域（`NAT_GATEWAY=yes` 时） | 公有子网、互联网网关、弹性 IP、NAT 网关和公有路由表 |
 | 控制面区域 | DynamoDB 表、控制器 Lambda、EventBridge Scheduler 规则、SNS 主题、控制台访问令牌 |
 | 控制台 | 一个 Python 进程，运行在本机或账号内的 EC2 上。关闭后不影响申请和通知 |
 
@@ -14,7 +15,7 @@
 
 - AWS CLI v2、`jq` 和 bash（AWS CloudShell 已具备；macOS 自带的 bash 3.2 可用）。
 - 凭证有权创建 IAM 角色以及 EC2、Lambda、Step Functions、DynamoDB、SNS、SSM、Scheduler 资源。
-- 每个部署区域还能再建一个 VPC（默认每区域 5 个）。
+- 每个部署区域还能再建一个 VPC（默认每区域 5 个）。开 NAT 时还要各有一个互联网网关和弹性 IP 的余量（默认各 5 个）。
 
 ## 配置
 
@@ -24,8 +25,9 @@ cd aws-gpu-hunter
 cp deploy/config.env.example deploy/config.env
 ```
 
-填写 `ACCOUNT_ID`（当前凭证不属于该账号时脚本直接退出）和 `PUBLIC_KEY`。其他配置项都有默认值，见文件内说明。
-`VPC_CIDR` 和 `CONTROL_REGION` 请在首次部署前确定，之后修改需要先拆除。
+填写 `ACCOUNT_ID`（当前凭证不属于该账号时脚本直接退出）和 `PUBLIC_KEY`。其他配置项都有默认值，文件里按网络、实例、权限和
+控制台分组说明。值不合法时脚本在做任何变更前退出。`VPC_CIDR` 和 `CONTROL_REGION` 请在首次部署前确定，之后修改需要先拆除。
+`VPC_CIDR` 不能在 10.0.0.0/16 或 172.31.0.0/16 内，AWS 不允许从这两段给 VPC 追加网段。
 
 CloudShell 无法访问 GitHub 时，在本机执行 `./deploy/bundle.sh`，再通过 **Actions → Upload file** 上传 `gpu-hunter.tar.gz`。
 
@@ -53,22 +55,52 @@ CloudShell 无法访问 GitHub 时，在本机执行 `./deploy/bundle.sh`，再�
 
 ## 网络和堡垒机
 
-第 n 个区域使用 `VPC_CIDR` 中第 n 个 /24 的第一个 /26（超过 4 个可用区时追加第二个 /26）。每个可用区一个 /28 子网，可容纳 11 台实例。
+第 n 个区域使用 `VPC_CIDR` 中第 n 个 /24 的第一个 /26（超过 4 个可用区时追加第二个 /26）。每个可用区都建一个 /28 私有子网，
+可容纳 11 台实例。启动模板不指定子网：每次启动实例时，实例申请函数在提供该机型的可用区子网中依次尝试。
 
-`deploy/out/network-<账号>.tsv` 列出各区域的 VPC ID、网段、路由表和安全组。对每个需要访问的区域：
+`deploy/out/network-<账号>.tsv` 列出各区域的 VPC ID、网段、路由表、安全组和 NAT 公网 IP。对每个需要访问的区域：
 
 1. 在堡垒机 VPC 与该区域 VPC 之间创建 peering 并接受。
 2. 两端路由表各添加一条到对端网段的路由。
-3. 在 `BASTION_CIDR` 填写堡垒机私网 IP，重新执行部署（或 `03-network.sh`），旧规则会被替换。
+3. 在 `BASTION_CIDR` 填写堡垒机私网 IP，重新执行部署（或 `03-network.sh`）。入站规则与 `BASTION_CIDR`、`BASTION_PORTS` 保持一致。
 
 注意 [VPC peering 配额](https://docs.aws.amazon.com/vpc/latest/peering/vpc-peering-connection-quotas.html)：每个 VPC 默认最多
 50 条活动连接（可提至 125）；待接受请求默认最多 25 条，一周未接受即过期；peering 不传递。跨区域 peering 不能引用对端安全组。
 
-GPU 实例不能访问公网。同区域 S3 经网关端点访问；需要其他出口时自行添加 NAT 网关。
+### NAT 网关
+
+默认情况下 GPU 实例不能访问公网，同区域 S3 经网关端点访问。设置 `NAT_GATEWAY=yes` 后，每个区域另外创建：
+
+- 公有子网，使用该区域 /24 的 `.128/28`，位于提供目标机型的可用区；
+- 互联网网关、弹性 IP，以及公有子网中的一个 NAT 网关；
+- 私有子网指向 NAT 网关的默认路由。
+
+实例申请函数不能在公有子网启动实例。NAT 网关按小时和流量计费（[定价](https://aws.amazon.com/cn/vpc/pricing/)）。已部署的环境
+重新执行部署即可开启。改回 `no` 不会删除已建的 NAT 网关，`destroy.sh` 会删。账号开启双向的
+[VPC Block Public Access](https://docs.aws.amazon.com/zh_cn/vpc/latest/userguide/security-vpc-bpa.html) 时 NAT 流量会被阻止，
+脚本只提示，不修改账号设置。
+
+## IAM 角色
+
+| 角色 | 使用者 | 权限 |
+|---|---|---|
+| `gpu-hunter-worker-role` | 实例申请 Lambda | 在本平台的私有子网、安全组和启动模板上开放行机型的实例，镜像限 Amazon 的或本账号打了 `app=gpu-hunter` 标签的；不能带公网 IP，不能用 IMDSv1；不能改全局设置、机型目录和操作记录 |
+| `gpu-hunter-controller-role` | 控制器 Lambda | 状态表及其变更流、扮演 `gpu-hunter-control`、发布到放行的主题、读群机器人地址 |
+| `gpu-hunter-control` | 控制器的 EC2 操作 | 查询、建立、绑定和取消容量预留、读探针输出、启动区域轮询 |
+| `gpu-hunter-console-role` | EC2 上的控制台（实例角色） | 状态表、扮演 `gpu-hunter-console-control`、列出主题、读控制台令牌 |
+| `gpu-hunter-operator-role` | `CONSOLE_OPERATOR_ARNS` 中在本机运行控制台的人 | 同上，但不能读令牌 |
+| `gpu-hunter-console-control` | 控制台的 EC2 操作 | 查询、启动模板版本、释放本平台实例、EC2 vCPU 配额申请 |
+| `gpu-hunter-sfn-role` | Step Functions | 调用实例申请函数、接续下一次执行 |
+| `gpu-hunter-scheduler-role` | EventBridge Scheduler | 调用控制器 |
+
+操作记录只能追加，不能修改或删除。`PERMISSIONS_BOUNDARY` 会设为以上所有角色的权限边界，边界需包含表中权限，否则平台无法工作。设置 `EBS_KMS_KEY_ALIAS` 后，
+实例申请角色另有该别名密钥的使用权限。
 
 ## 控制台
 
-**本机：** `./deploy/run-local.sh --profile <profile>`，打开输出的地址。控制面区域从 `deploy/config.env` 读取。
+**本机：** 部署前把您的 IAM 角色或用户 ARN 写进 `CONSOLE_OPERATOR_ARNS`（管理员也一样），再执行
+`./deploy/run-local.sh --profile <profile>`，打开输出的地址。控制台用您的凭证扮演 `gpu-hunter-operator-role`，之后全部操作都用
+该角色。控制面区域和账号从 `deploy/config.env` 读取。之后修改 `CONSOLE_OPERATOR_ARNS` 要执行 `./deploy/01-iam.sh --apply`。
 
 **EC2**（在 CloudShell 中经 SSM 安装，无需 SSH）：账号内一台能访问 AWS 公共端点的 Amazon Linux 2023 实例（本平台创建的 VPC 不行）。
 
@@ -80,7 +112,8 @@ GPU 实例不能访问公网。同区域 S3 经网关端点访问；需要其他
 
 ## 通知
 
-设置 `NOTIFY_EMAILS` 或在控制台选择主题，并在邮件中确认订阅。群机器人地址：
+设置 `NOTIFY_EMAILS` 或在控制台选择主题，并在邮件中确认订阅。平台只能发布到控制面区域名称以 `gpu-hunter-` 开头的主题，以及
+`NOTIFY_TOPIC_ARNS` 中列出的主题。群机器人地址：
 
 ```bash
 aws ssm put-parameter --region <控制面区域> --name /gpu-hunter/webhook-url --type SecureString --value '<机器人地址>'
@@ -96,6 +129,16 @@ aws ssm put-parameter --region <控制面区域> --name /gpu-hunter/webhook-url 
 ## 更新
 
 拉取最新代码后再次执行 `./deploy/deploy.sh --apply`（本机控制台需重启）。启动模板只在首次部署时创建，之后在控制台维护版本。
+`IDLE_MINUTES` 等控制台默认值，`config.env` 中填了就在每次部署时写入，留空则保留控制台里的值。
+
+从收紧 IAM 权限之前部署的版本升级时：
+
+- `ALLOWED_FAMILIES` 现在默认只含 `INSTANCE_TYPES` 用到的系列。`config.env` 若是从旧样例复制的，里面还列着全部 GPU 系列，
+  请清空或改成需要的系列。
+- 控制台里选过名称不以 `gpu-hunter-` 开头的通知主题时，把它加进 `NOTIFY_TOPIC_ARNS`。
+- 运行本机控制台前，把您的 IAM 角色写进 `CONSOLE_OPERATOR_ARNS`。
+- 自定义 AMI 和它的快照打上 `app=gpu-hunter` 标签。
+- 装在 EC2 上的控制台改用 `gpu-hunter-console-control`：配置了 `CONSOLE_INSTANCE_ID` 时部署会重装，否则重跑一次 `06-console.sh`。
 
 ## 拆除
 
@@ -105,7 +148,8 @@ aws ssm put-parameter --region <控制面区域> --name /gpu-hunter/webhook-url 
 ```
 
 有平台实例运行时拒绝执行（`--terminate-instances` 需输入数量确认）。只删除本平台创建的资源；VPC 上仍有 peering 的区域保留网络（除非指定
-`--delete-peering`）。状态表删除前备份到 `deploy/out/`，`--keep-data` 可保留。`--region` 只拆除指定区域。
+`--delete-peering`）；NAT 网关、弹性 IP、公有子网和互联网网关在任何情况下都删除。状态表删除前备份到 `deploy/out/`，
+`--keep-data` 可保留。`--region` 只拆除指定区域。
 
 ## 常见问题
 
@@ -113,5 +157,8 @@ aws ssm put-parameter --region <控制面区域> --name /gpu-hunter/webhook-url 
 |---|---|
 | `VpcLimitExceeded` | 删除不用的 VPC 或申请提高配额后重新执行 |
 | 申请实例时 `VcpuLimitExceeded` | 申请 G/VT 配额 |
-| 默认 EBS 加密使用客户管理密钥 | 授予 `gpu-hunter-worker-role` 使用该密钥的权限 |
-| 自定义 AMI 被拒绝 | 只允许 Amazon 和本账号的镜像 |
+| 默认 EBS 加密使用客户管理密钥 | 把该密钥的别名填进 `EBS_KMS_KEY_ALIAS` 后重新部署 |
+| 控制台的“操作员角色”检查失败 | 把您的 IAM 角色写进 `CONSOLE_OPERATOR_ARNS`，执行 `./deploy/01-iam.sh --apply` |
+| 启动实例报 `UnauthorizedOperation` | 模板版本设了 IMDSv1 或公网 IP、用了本平台以外的子网或安全组，或机型不在 `ALLOWED_FAMILIES` 内 |
+| 已启用 NAT，实例仍无法访问公网 | 检查 VPC Block Public Access，以及私有路由表的默认路由是否指向 NAT 网关 |
+| 自定义 AMI 被拒绝 | 只允许 Amazon 的镜像，以及本账号中镜像和快照都打了 `app=gpu-hunter` 标签的 |

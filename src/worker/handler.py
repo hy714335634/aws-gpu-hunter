@@ -235,7 +235,8 @@ class Tick:
 
     def params(self, request, itype, claim, template, subnet, index):
         rid, token = request["request_id"], claim["token"]
-        tags = dict(self.config.get("tags") or {})
+        tags = dict(self.settings.get("extra_tags") or {})   # 部署时的 EXTRA_TAGS，区域和任务的标签可以覆盖
+        tags.update(self.config.get("tags") or {})
         tags.update(request.get("tags") or {})
         tags.update({"app": "gpu-hunter", "Name": f"gpu-hunter-{rid}", "gpu-hunter:request": rid,
                      "gpu-hunter:claim": token, "gpu-hunter:owner": request.get("owner", "")})

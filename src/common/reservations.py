@@ -198,6 +198,7 @@ class Run:
                 # 没有结果时下一轮用同一个令牌重发，不会建出两个
                 "ClientToken": f"gh-{self.iid}-{int(self.item['requested_ts'])}-{int(self.item.get('attempts') or 0)}",
                 "TagSpecifications": [{"ResourceType": "capacity-reservation", "Tags": [
+                    *({"Key": k, "Value": str(v)} for k, v in (store.settings().get("extra_tags") or {}).items()),
                     {"Key": "app", "Value": "gpu-hunter"}, {"Key": "Name", "Value": f"gpu-hunter-{self.iid}"},
                     {"Key": "gpu-hunter:instance", "Value": self.iid},
                     {"Key": "gpu-hunter:owner", "Value": str(self.item.get("requested_by") or "")[:128]}]}],

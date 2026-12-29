@@ -34,7 +34,9 @@ if [ "$APPLY" -ne 1 ]; then
 fi
 if [ -s "$FAILED_FILE" ]; then log "其余区域部署完成。接下来："; else log "部署完成。接下来："; fi
 log "  1. 配堡垒机到各区域 VPC 的 peering 和双向路由（网络表见 deploy/out/network-$ACCOUNT_ID.tsv）"
-[ -n "$(bastion_cidr)" ] || log "  2. 在 config.env 填 BASTION_CIDR，重跑 ./deploy.sh --apply 放行 SSH"
+[ -n "$(bastion_cidrs)" ] || log "  2. 在 config.env 填 BASTION_CIDR，重跑 ./deploy.sh --apply 放行 SSH"
+[ "$NAT_GATEWAY" != yes ] || log "  · NAT 的出口 IP 在网络表的 nat_public_ip 列；NAT 网关按小时计费"
+[ -n "${CONSOLE_OPERATOR_ARNS:-}" ] || log "  · 本机运行控制台前，把您的 IAM 角色写进 CONSOLE_OPERATOR_ARNS 后重跑 ./01-iam.sh --apply"
 log "  · 配额: ../prepare-regions.sh request-quota --account $ACCOUNT_ID --apply"
 [ -n "${CONSOLE_INSTANCE_ID:-}" ] || log "  · 控制台: ./06-console.sh --instance-id <本账号 EC2> --apply，或在本机 ./run-local.sh --profile <本账号>"
 if [ -s "$FAILED_FILE" ]; then log "上面列出的区域还要处理。"; exit 1; fi

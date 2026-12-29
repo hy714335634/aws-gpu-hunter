@@ -18,7 +18,7 @@ elif [ "$APPLY" -eq 1 ]; then
     --key-schema AttributeName=pk,KeyType=HASH AttributeName=sk,KeyType=RANGE \
     --global-secondary-indexes "IndexName=gsi1,KeySchema=[{AttributeName=gsi1pk,KeyType=HASH},{AttributeName=gsi1sk,KeyType=RANGE}],Projection={ProjectionType=ALL}" \
     --billing-mode PAY_PER_REQUEST --stream-specification StreamEnabled=true,StreamViewType=NEW_AND_OLD_IMAGES \
-    --deletion-protection-enabled --tags "Key=app,Value=$APP" >/dev/null
+    --deletion-protection-enabled --tags "$(tag_list)" >/dev/null
   aws dynamodb wait table-exists --region $R --table-name $TABLE_NAME
   did "表 $TABLE_NAME"
 else plan "创建表 ${TABLE_NAME}（按需计费、变更流、删除保护）"; fi
@@ -35,7 +35,7 @@ log "2/5 通知主题和访问令牌"
 TOPIC_ARN="arn:aws:sns:$R:$A:gpu-hunter-notify"
 if [ "$APPLY" -eq 1 ]; then
   if quiet_exists aws sns get-topic-attributes --region $R --topic-arn "$TOPIC_ARN"; then skip "SNS 主题 gpu-hunter-notify"; else
-    aws sns create-topic --region $R --name gpu-hunter-notify --tags "Key=app,Value=$APP" >/dev/null
+    aws sns create-topic --region $R --name gpu-hunter-notify --tags "$(tag_list)" >/dev/null
     did "SNS 主题 gpu-hunter-notify（默认通知主题，控制台里可以换成别的）"
   fi
   for email in ${NOTIFY_EMAILS:-}; do
@@ -51,7 +51,7 @@ if quiet_exists aws ssm get-parameter --region $R --name /gpu-hunter/api-token; 
   skip "/gpu-hunter/api-token"
 elif [ "$APPLY" -eq 1 ]; then
   secret=$(mktemp); openssl rand -hex 24 | tr -d '\n' >"$secret"
-  aws ssm put-parameter --region $R --name /gpu-hunter/api-token --type SecureString --value "file://$secret" --tags "Key=app,Value=$APP" >/dev/null
+  aws ssm put-parameter --region $R --name /gpu-hunter/api-token --type SecureString --value "file://$secret" --tags "$(tag_list)" >/dev/null
   rm -f "$secret"
   did "云上控制台的访问令牌，存入 SSM SecureString /gpu-hunter/api-token"
 else plan "生成随机令牌存入 SSM /gpu-hunter/api-token"; fi

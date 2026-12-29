@@ -3,12 +3,14 @@ import json
 import pathlib
 import re
 import unittest
+from unittest.mock import patch
 
 import fakes
 from fakes import E, G
 from moto import mock_aws
 
 import api
+import awsx
 import configio
 import reservations
 import store
@@ -282,6 +284,51 @@ class ApiTest(unittest.TestCase):
         history = self.call("GET", "quotas/us-east-1/history", query={"code": ["L-DB2E81BA"]})
         self.assertEqual(history["requests"][0]["status"], "PENDING")
         self.assertIn("申请配额", [e["action"] for e in self.call("GET", "audit")["entries"]])
+
+    def test_notifications_only_go_to_allowed_topics(self):
+        import boto3
+        sns = boto3.client("sns", region_name="us-east-1")
+        own = sns.create_topic(Name="gpu-hunter-notify")["TopicArn"]
+        listed = sns.create_topic(Name="gpu-alerts")["TopicArn"]
+        other = sns.create_topic(Name="deploy-pipeline")["TopicArn"]
+        store.update("SETTINGS", "GLOBAL", {"allowed_topics": [own.rsplit(":", 1)[0] + ":gpu-hunter-*", listed]})
+        api.invalidate()
+        topics = self.call("GET", "sns/topics", query={"region": ["us-east-1"]})["topics"]
+        self.assertEqual([t["name"] for t in topics], ["gpu-alerts", "gpu-hunter-notify"])
+        self.call("PATCH", "settings", {"notify": {"topic_arn": listed}})
+        refused = self.call("PATCH", "settings", {"notify": {"topic_arn": other}}, expect=400)
+        self.assertIn("NOTIFY_TOPIC_ARNS", refused["error"])
+        self.call("POST", "notify/test", {"topic_arn": other}, expect=400)
+        config = self.call("GET", "export")
+        config["settings"]["notify"]["topic_arn"] = other
+        checked = self.call("POST", "import", {"config": config})
+        self.assertFalse(checked["valid"], checked)
+
+    def test_template_page_lists_launch_subnets(self):
+        region = self.call("GET", "templates")["regions"][0]
+        detail = self.call("GET", f"templates/{region['region']}/{region['templates'][0]['id']}")
+        self.assertEqual(len(detail["subnets"]), 4)
+        self.assertEqual({s["az_id"] for s in detail["subnets"]}, set(fakes.azs(region["region"])))
+
+    def test_local_console_needs_its_role(self):
+        class Denied(fakes.FakeSTS):
+            def get_caller_identity(self):
+                if awsx._state["base"]:
+                    raise fakes.error("AccessDenied", "AssumeRole")
+                return super().get_caller_identity()
+
+        with patch.object(fakes, "FakeSTS", Denied):
+            view = api.connect(None)
+        self.assertFalse(view["connected"], view)
+        self.assertEqual([(c["name"], c["ok"]) for c in view["checks"]], [("凭证", True), ("操作员角色", False)])
+        self.assertIn("CONSOLE_OPERATOR_ARNS", view["checks"][1]["detail"])
+
+    def test_only_platform_templates_can_be_read_or_changed(self):
+        region = self.call("GET", "templates")["regions"][0]["region"]
+        refused = self.call("GET", f"templates/{region}/lt-0123456789abcdef0", expect=400)
+        self.assertIn("不是本平台的启动模板", refused["error"])
+        self.call("POST", f"templates/{region}/lt-0123456789abcdef0/versions", {"changes": {"root_gb": 500}}, expect=400)
+        self.call("POST", f"templates/{region}/lt-0123456789abcdef0/default", {"version": 1}, expect=400)
 
     def test_overview_flags_requests_with_nowhere_to_go(self):
         self.submit()

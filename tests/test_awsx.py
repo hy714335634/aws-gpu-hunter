@@ -1,6 +1,10 @@
 """客户端缓存：全进程共用，线程池不重复建会话（区域多时会吃光 Lambda 内存）。"""
+import json
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+
+import boto3
+from moto import mock_aws
 
 import fakes  # noqa: F401  设置测试环境变量
 import awsx
@@ -23,6 +27,23 @@ class ClientCacheTest(unittest.TestCase):
         first = awsx.client("sns", "us-east-1")
         awsx.configure(role=None)
         self.assertIsNot(awsx.client("sns", "us-east-1"), first)
+
+
+class RoleSessionTest(unittest.TestCase):
+    """本机控制台扮演控制台角色后，所有调用都用角色的身份。"""
+
+    def tearDown(self):
+        awsx.configure(role=None)
+
+    def test_calls_go_through_the_base_role(self):
+        with mock_aws():
+            iam = boto3.client("iam", region_name="us-east-1")
+            arn = iam.create_role(RoleName="gpu-hunter-console-role", AssumeRolePolicyDocument=json.dumps(
+                {"Version": "2012-10-17", "Statement": []}))["Role"]["Arn"]
+            awsx.set_factory(None)
+            awsx.configure(base=arn)
+            caller = awsx.client("sts", "us-east-1").get_caller_identity()["Arn"]
+            self.assertIn(":assumed-role/gpu-hunter-console-role/", caller)
 
 
 if __name__ == "__main__":

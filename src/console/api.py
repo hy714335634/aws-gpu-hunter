@@ -4,6 +4,7 @@
 import fnmatch
 import json
 import logging
+import os
 import re
 import secrets
 import threading
@@ -43,9 +44,11 @@ def set_mode(mode):
 
 
 def connect(profile=None, role=None):
-    """用某个 profile（云上是实例角色）连接平台并逐项检查。任何一项失败都如实返回。"""
-    awsx.configure(profile=profile, role=role)
-    checks, identity = [], None
+    """用某个 profile（云上是实例角色）连接平台并逐项检查。任何一项失败都如实返回。
+    本机运行时只在扮演操作员角色之后才发请求，不用 profile 自身的权限操作任何资源。"""
+    _session["connected"] = False   # 切换期间拒绝其他请求
+    local = _session["mode"] == "local"
+    checks, identity, base = [], None, None
 
     def check(name, fn):
         try:
@@ -61,11 +64,31 @@ def connect(profile=None, role=None):
 
     def who():
         nonlocal identity
-        out = awsx.client("sts", awsx.TABLE_REGION).get_caller_identity()
+        out = awsx.source_identity(profile)
         identity = {"account": out["Account"], "arn": out["Arn"]}
         return out["Arn"]
 
+    def operator_role():
+        nonlocal base
+        if ":assumed-role/gpu-hunter-operator-role/" in identity["arn"]:
+            awsx.configure(profile=profile, role=role)
+            return "当前凭证就是操作员角色"
+        account = os.environ.get("GPU_HUNTER_ACCOUNT") or identity["account"]
+        base = f"arn:aws:iam::{account}:role/gpu-hunter-operator-role"
+        awsx.configure(profile=profile, role=role, base=base)
+        try:
+            awsx.client("sts", awsx.TABLE_REGION).get_caller_identity()
+        except (BotoCoreError, ClientError) as err:
+            code = err.response["Error"]["Code"] if isinstance(err, ClientError) else type(err).__name__
+            raise Bad(f"不能扮演 {base}（{code}）。把您的 IAM 角色或用户写进 deploy/config.env 的 "
+                      "CONSOLE_OPERATOR_ARNS，再运行 ./deploy/01-iam.sh --apply")
+        return base
+
     connected = check("凭证", who)
+    if connected and local:
+        connected = check("操作员角色", operator_role)
+    elif connected:
+        awsx.configure(profile=profile, role=role)
     settings = {}
 
     def table():
@@ -78,7 +101,7 @@ def connect(profile=None, role=None):
     connected = connected and check("状态表", table)
     if connected:
         role = role or settings.get("control_role_arn")
-        awsx.configure(profile=profile, role=role)
+        awsx.configure(profile=profile, role=role, base=base)
 
         def control():
             if not role:
@@ -779,8 +802,8 @@ def get_catalog(query):
 
 def check_family(itype, families):
     if not any(fnmatch.fnmatchcase(itype, pattern) for pattern in families):
-        raise Bad(f"{itype} 没有被 IAM 放行（当前放行 {' '.join(families)}）。"
-                  f"在 deploy/config.env 的 ALLOWED_FAMILIES 里加上后重跑 01-iam.sh")
+        raise Bad(f"{itype} 没有被 IAM 放行（当前放行 {' '.join(families)}）。在 deploy/config.env 的 "
+                  f"ALLOWED_FAMILIES 里写全要放行的系列（含它），再运行 ./deploy/deploy.sh --apply")
 
 
 def add_types(body, actor):
@@ -916,9 +939,16 @@ def known_region(name):
     return awsx.client("ec2", name, control=True)
 
 
+def our_template(ec2, template_id):
+    """只处理本平台的启动模板。查询接口没法按资源限权，这里按 app 标签核对，免得读到账号里别的模板。"""
+    if template_id not in {t["id"] for t in templates.list_templates(ec2)}:
+        raise templates.Invalid("不是本平台的启动模板")
+
+
 def template_versions(name, template_id):
     ec2 = known_region(name)
     ssm = awsx.client("ssm", name, control=True)
+    our_template(ec2, template_id)
     found = templates.versions(ec2, template_id)
     images = {}
     for version in found[:10]:
@@ -933,7 +963,7 @@ def template_versions(name, template_id):
     config = regions_()[name]
     groups = ec2.describe_security_groups(Filters=[{"Name": "tag:app", "Values": ["gpu-hunter"]}])["SecurityGroups"]
     keys = ec2.describe_key_pairs()["KeyPairs"]
-    return {"versions": found, "selected": config.get("template") or {},
+    return {"versions": found, "selected": config.get("template") or {}, "subnets": config.get("subnets") or [],
             "overrides": config.get("template_overrides") or {},
             "security_groups": [{"id": g["GroupId"], "name": g["GroupName"]} for g in groups],
             "key_pairs": sorted(k["KeyName"] for k in keys)}
@@ -942,6 +972,7 @@ def template_versions(name, template_id):
 def apply_template(name, template_id, changes, source, description, set_default, use):
     ec2 = known_region(name)
     ssm = awsx.client("ssm", name, control=True)
+    our_template(ec2, template_id)
     version = templates.new_version(ec2, ssm, template_id, source, changes, description)
     if set_default:
         templates.set_default(ec2, template_id, version)
@@ -994,7 +1025,9 @@ def bulk_templates(body, actor):
 
 def set_default_version(name, template_id, body, actor):
     version = as_int(body.get("version"), 1, 100000, "版本号")
-    templates.set_default(known_region(name), template_id, version)
+    ec2 = known_region(name)
+    our_template(ec2, template_id)
+    templates.set_default(ec2, template_id, version)
     store.audit(actor, "设置默认模板版本", f"{name}/{template_id}", f"v{version}")
     return {"ok": True}
 
@@ -1070,10 +1103,18 @@ def get_settings(query):
     return view
 
 
+def check_topic(arn):
+    """通知只能发到部署时放行的主题（IAM 也只放行这些）。"""
+    allowed = settings_().get("allowed_topics") or []
+    if arn and allowed and not any(fnmatch.fnmatchcase(arn, pattern) for pattern in allowed):
+        raise Bad("平台没有放行这个主题。写进 deploy/config.env 的 NOTIFY_TOPIC_ARNS，再运行 ./deploy/deploy.sh --apply")
+
+
 def patch_settings(body, actor):
     errors = configio.validate({"format": configio.FORMAT, "version": 1, "settings": body}, [], [])
     if errors:
         raise Bad("; ".join(errors))
+    check_topic((body.get("notify") or {}).get("topic_arn"))
     configio.apply({"settings": body})
     store.audit(actor, "修改设置", "", json.dumps(body, ensure_ascii=False))
     invalidate()
@@ -1092,6 +1133,9 @@ def sns_topics(query):
         if not resp.get("NextToken"):
             break
         kwargs["NextToken"] = resp["NextToken"]
+    allowed = settings_().get("allowed_topics")
+    if allowed:
+        topics = [t for t in topics if any(fnmatch.fnmatchcase(t, pattern) for pattern in allowed)]
 
     def describe(arn):
         try:
@@ -1107,6 +1151,7 @@ def test_notify(body, actor):
     topic = str(body.get("topic_arn") or "")
     if topic and not configio.TOPIC.match(topic):
         raise Bad("不是 SNS 标准主题的 ARN")
+    check_topic(topic)
     store.kick("test_notify", topic_arn=topic, actor=actor)
     return {"queued": True}
 
@@ -1134,6 +1179,11 @@ def import_config(body, actor):
                 check_family(name, families)
             except Bad as err:
                 errors.append(str(err))
+    if not errors:
+        try:
+            check_topic(((data.get("settings") or {}).get("notify") or {}).get("topic_arn"))
+        except Bad as err:
+            errors.append(str(err))
     if errors:
         return {"valid": False, "errors": errors[:50], "changes": []}
     changes = [{"path": p, "old": o, "new": n} for p, o, n in configio.diff(data)]

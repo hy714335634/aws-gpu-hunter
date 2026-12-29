@@ -9,7 +9,8 @@ import awsx
 import fleet
 import store
 log = logging.getLogger(__name__)
-LINE = re.compile(r"GPUH1 t=(\d{10}) (?:(nogpu)|u=(-?\d+(?:,-?\d+)*) m=(\d+(?:,\d+)*) p=(\d+)) end")
+# 实例上的 root 可以往串口写任意内容，所以限定每个数的位数和个数
+LINE = re.compile(r"GPUH1 t=(\d{10}) (?:(nogpu)|u=(-?\d{1,3}(?:,-?\d{1,3}){0,63}) m=(\d{1,9}(?:,\d{1,9}){0,63}) p=(\d{1,7})) end")
 STALE = 900       # 超过 15 分钟没有新数据
 WARMUP = 900      # 启动不到 15 分钟还没数据，算等待而不是异常
 GAP = 600         # 两条记录相隔超过 10 分钟，中间发生了什么不知道，闲置时间重新计
@@ -49,7 +50,7 @@ def evaluate(previous, samples, now, conf, launched):
               "procs": int(prev.get("procs") or 0), "nogpu": bool(prev.get("nogpu"))}
     for sample in samples:
         stamp = sample["t"]
-        if stamp <= seen or stamp < launched - 60:  # 复用过的缓冲区里可能有启动前的行
+        if stamp <= seen or stamp < launched - 60 or stamp > now + GAP:  # 启动前的旧行和未来时间都不算
             continue
         if seen and stamp - seen > GAP:
             idle_since = None
@@ -100,12 +101,16 @@ def check(nodes, now=None, alert=False):
         except (ClientError, BotoCoreError) as err:
             log.warning("console output of %s: %s", node["instance_id"], err)
             return None
-        probe = evaluate(node.get("probe"), parse(text), now, conf, fleet.epoch(node["launched_at"]))
-        # 每一段闲置只提醒一次
-        fresh = alert and probe["state"] == "idle" and probe.get("alerted") != probe["idle_since"]
-        if fresh:
-            probe["alerted"] = probe["idle_since"]
-        store.update_node(node["instance_id"], {"probe": probe})
+        try:
+            probe = evaluate(node.get("probe"), parse(text), now, conf, fleet.epoch(node["launched_at"]))
+            # 每一段闲置只提醒一次
+            fresh = alert and probe["state"] == "idle" and probe.get("alerted") != probe["idle_since"]
+            if fresh:
+                probe["alerted"] = probe["idle_since"]
+            store.update_node(node["instance_id"], {"probe": probe})
+        except Exception:  # noqa: BLE001  一台实例的数据有问题，其他实例照常检查
+            log.exception("idle check of %s", node["instance_id"])
+            return None
         return dict(node, probe=probe) if fresh else None
 
     with ThreadPoolExecutor(max_workers=8) as pool:

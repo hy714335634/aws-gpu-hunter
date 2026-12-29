@@ -86,6 +86,17 @@ class SchedulerTest(Base):
         region = store.region("us-east-1")
         self.assertEqual((float(region["weights"][E]), int(region["launched"][E])), (0.5, 2))
 
+    def test_launched_instances_carry_deploy_tags(self):
+        store.update("SETTINGS", "GLOBAL", {"extra_tags": {"team": "ai", "env": "prod"}})
+        store.update("REGION#us-east-1", "CONFIG", {"tags": {"env": "lab"}})
+        worker.clear_cache()
+        fakes.request(need={E: 1})
+        ec2 = self.aws.region("us-east-1")
+        ec2.behaviour = ["ok"]
+        self.tick()
+        tags = {t["Key"]: t["Value"] for t in ec2.calls[0]["TagSpecifications"][0]["Tags"]}
+        self.assertEqual((tags["team"], tags["env"], tags["app"]), ("ai", "lab", "gpu-hunter"))
+
     def test_priority_then_submit_time(self):
         fakes.request("old", need={E: 1}, priority=2, created="2026-12-28T00:00:00Z")
         fakes.request("vip", need={E: 1}, priority=1, created="2026-12-28T01:00:00Z")

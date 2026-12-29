@@ -2,6 +2,7 @@
 # 拆除平台。默认只列出要删什么，加 --apply 才删。可重复执行，删过的跳过。
 # 只删本平台建的资源（带 app=gpu-hunter 标签或固定名称）。
 # 默认不碰：堡垒机、VPC peering、您自己建的 SNS 主题和密钥对。有平台实例在运行时拒绝拆除。
+# NAT 网关、弹性 IP、公有子网和互联网网关按小时计费或对外暴露，即使因为 peering 保留网络也会删。
 . "$(dirname "$0")/lib.sh"
 usage() {
   cat <<'EOF'
@@ -62,10 +63,51 @@ delete_log_group() { # 区域 名称
   [ -z "$found" ] || run "删日志组 $2" aws logs delete-log-group --region "$1" --log-group-name "$2"
 }
 
+delete_rtb() { # 区域 路由表 说明：先解除子网关联再删
+  local r="$1" rtb="$2" x
+  for x in $(ids aws ec2 describe-route-tables --region "$r" --route-table-ids "$rtb" --query 'RouteTables[0].Associations[?!Main].RouteTableAssociationId'); do
+    run "解除路由表关联 $x" aws ec2 disassociate-route-table --region "$r" --association-id "$x"
+  done
+  run "删$3 $rtb" retry aws ec2 delete-route-table --region "$r" --route-table-id "$rtb"
+}
+
+destroy_nat() { # 区域 VPC
+  local r="$1" vpc="$2" x nats left rtb dest block assoc
+  rtb=$(first aws ec2 describe-route-tables --region "$r" --filters "Name=vpc-id,Values=$vpc" "Name=tag:Name,Values=gpu-hunter" --query 'RouteTables[0].RouteTableId' --output text)
+  nats=$(ids aws ec2 describe-nat-gateways --region "$r" --filter "Name=vpc-id,Values=$vpc" "Name=tag:app,Values=$APP" \
+    --query "NatGateways[?State!='deleted' && State!='deleting'].NatGatewayId")
+  for x in $nats; do
+    if [ -n "$rtb" ]; then # 网络保留时，指向已删 NAT 的默认路由会变成黑洞
+      dest=$(first aws ec2 describe-route-tables --region "$r" --route-table-ids "$rtb" --query "RouteTables[0].Routes[?NatGatewayId=='$x'].DestinationCidrBlock | [0]" --output text)
+      [ -z "$dest" ] || run "删指向 $x 的路由" aws ec2 delete-route --region "$r" --route-table-id "$rtb" --destination-cidr-block "$dest"
+    fi
+    run "删 NAT 网关 $x" aws ec2 delete-nat-gateway --region "$r" --nat-gateway-id "$x"
+  done
+  if [ "$APPLY" -eq 1 ]; then
+    left=$(ids aws ec2 describe-nat-gateways --region "$r" --filter "Name=vpc-id,Values=$vpc" "Name=tag:app,Values=$APP" --query "NatGateways[?State!='deleted'].NatGatewayId")
+    # shellcheck disable=SC2086
+    [ -z "$left" ] || aws ec2 wait nat-gateway-deleted --region "$r" --nat-gateway-ids $left
+  fi
+  for x in $(ids aws ec2 describe-subnets --region "$r" --filters "Name=vpc-id,Values=$vpc" "Name=tag:gpu-hunter:tier,Values=public" --query 'Subnets[].SubnetId'); do
+    block=$(first aws ec2 describe-subnets --region "$r" --subnet-ids "$x" --query 'Subnets[0].CidrBlock' --output text)
+    run "删公有子网 $x" retry aws ec2 delete-subnet --region "$r" --subnet-id "$x"
+    assoc=$(first aws ec2 describe-vpcs --region "$r" --vpc-ids "$vpc" --query "Vpcs[0].CidrBlockAssociationSet[?CidrBlock=='$block' && CidrBlockState.State=='associated'].AssociationId | [0]" --output text)
+    [ -z "$assoc" ] || run "从 VPC 移除网段 $block" aws ec2 disassociate-vpc-cidr-block --region "$r" --association-id "$assoc"
+  done
+  for x in $(ids aws ec2 describe-route-tables --region "$r" --filters "Name=vpc-id,Values=$vpc" "Name=tag:Name,Values=gpu-hunter-public" --query 'RouteTables[].RouteTableId'); do
+    delete_rtb "$r" "$x" 公有路由表
+  done
+  for x in $(ids aws ec2 describe-internet-gateways --region "$r" --filters "Name=attachment.vpc-id,Values=$vpc" "Name=tag:app,Values=$APP" --query 'InternetGateways[].InternetGatewayId'); do
+    run "卸下互联网网关 $x" retry aws ec2 detach-internet-gateway --region "$r" --internet-gateway-id "$x" --vpc-id "$vpc"
+    run "删互联网网关 $x" aws ec2 delete-internet-gateway --region "$r" --internet-gateway-id "$x"
+  done
+}
+
 destroy_network() { # 区域
   local r="$1" vpc vpcs peerings x list
   vpcs=$(ids aws ec2 describe-vpcs --region "$r" --filters "Name=tag:app,Values=$APP" --query 'Vpcs[].VpcId')
   for vpc in $vpcs; do
+    destroy_nat "$r" "$vpc"
     peerings=$(ids aws ec2 describe-vpc-peering-connections --region "$r" \
       --filters "Name=status-code,Values=initiating-request,pending-acceptance,provisioning,active" \
       --query "VpcPeeringConnections[?RequesterVpcInfo.VpcId=='$vpc' || AccepterVpcInfo.VpcId=='$vpc'].VpcPeeringConnectionId" | tr '\n' ' ')
@@ -90,9 +132,13 @@ destroy_network() { # 区域
     done
     list=$(ids aws ec2 describe-route-tables --region "$r" --filters "Name=vpc-id,Values=$vpc" "Name=tag:app,Values=$APP" --query 'RouteTables[].RouteTableId')
     for x in $list; do
-      run "删路由表 $x" aws ec2 delete-route-table --region "$r" --route-table-id "$x"
+      delete_rtb "$r" "$x" 路由表
     done
     run "删 VPC $vpc" aws ec2 delete-vpc --region "$r" --vpc-id "$vpc"
+  done
+  # 弹性 IP 不挂在 VPC 上，按区域释放；刚删完 NAT 时解绑要等一下
+  for x in $(ids aws ec2 describe-addresses --region "$r" --filters "Name=tag:app,Values=$APP" --query 'Addresses[].AllocationId'); do
+    run "释放弹性 IP $x" retry aws ec2 release-address --region "$r" --allocation-id "$x"
   done
 }
 
@@ -201,7 +247,8 @@ destroy_control() {
     fi
     run "删实例配置文件 gpu-hunter-console" aws iam delete-instance-profile --instance-profile-name gpu-hunter-console
   fi
-  for x in gpu-hunter-console-role gpu-hunter-controller-role gpu-hunter-scheduler-role gpu-hunter-worker-role gpu-hunter-sfn-role gpu-hunter-control; do
+  for x in gpu-hunter-console-role gpu-hunter-operator-role gpu-hunter-controller-role gpu-hunter-scheduler-role \
+    gpu-hunter-worker-role gpu-hunter-sfn-role gpu-hunter-control gpu-hunter-console-control; do
     delete_role "$x"
   done
   if quiet_exists aws dynamodb describe-table --region $R --table-name $TABLE_NAME; then

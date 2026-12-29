@@ -97,7 +97,9 @@ class ServerTest(unittest.TestCase):
         view = json.loads(data)
         self.assertEqual(resp.status, 200)
         self.assertTrue(view["connected"], view)
-        self.assertEqual([c["ok"] for c in view["checks"]], [True] * 5, view["checks"])
+        self.assertEqual([c["name"] for c in view["checks"]],
+                         ["凭证", "操作员角色", "状态表", "EC2 操作角色", "自动调度", "区域部署"])
+        self.assertTrue(all(c["ok"] for c in view["checks"]), view["checks"])
 
 
 if __name__ == "__main__":

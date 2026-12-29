@@ -51,6 +51,14 @@ class Base(unittest.TestCase):
 
 
 class ConvertTest(Base):
+    def test_reservation_carries_deploy_tags(self):
+        store.update("SETTINGS", "GLOBAL", {"extra_tags": {"cost-center": "1234"}})
+        node = self.node()
+        reservations.request(node, 0, "alice")
+        self.run_once()
+        tags = {t["Key"]: t["Value"] for t in self.ec2.cr_calls[0]["TagSpecifications"][0]["Tags"]}
+        self.assertEqual((tags["cost-center"], tags["app"]), ("1234", "gpu-hunter"))
+
     def test_targeted_reservation_binds_exactly_this_instance(self):
         other, node = self.node(), self.node()
         self.assertIsNotNone(reservations.request(node, 0, "alice"))

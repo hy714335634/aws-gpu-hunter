@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 第 4 步：每个区域的密钥对、默认启动模板、实例申请函数和状态机。代码有改动时重新运行即可更新。
-# 启动模板名叫 gpu-hunter，不写机型（发起请求时指定）。启动时安装 GPU 闲置探针，容量预留偏好设为 none，
+# 启动模板名叫 gpu-hunter，不写机型（发起请求时指定），也不写子网：启动时由实例申请函数在本区域各可用区的私有子网里
+# 依次尝试（EC2 启动模板只能写一个子网，写了反而只能开在一个可用区）。启动时安装 GPU 闲置探针，容量预留偏好设为 none，
 # 这样运行中的实例以后能单独绑定预留。模板已经存在时不改，之后在控制台“启动模板”页维护版本。
 . "$(dirname "$0")/lib.sh"
 usage() { echo "用法: ./04-compute.sh [--config 文件] [--region 区域]... [--apply]（先执行 03-network.sh）"; }
@@ -12,7 +13,6 @@ R=$CONTROL_REGION
 A=$ACCOUNT_ID
 TABLE_ARN="arn:aws:dynamodb:$R:$A:table/$TABLE_NAME"
 AMI_SSM_PARAM="${AMI_SSM_PARAM:-/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-24.04/latest/ami-id}"
-ROOT_VOLUME_GB="${ROOT_VOLUME_GB:-300}"
 WORKER_ENV=$(jq -nc --arg t "$TABLE_ARN" --arg region "$R" '{Variables:{TABLE_ARN:$t,TABLE_REGION:$region}}')
 package worker
 KEY_FILE="$BUILD_DIR/key.pub"
@@ -20,19 +20,38 @@ if [ -n "${PUBLIC_KEY:-}" ]; then printf '%s\n' "$PUBLIC_KEY" >"$KEY_FILE"; else
 grep -Eq '^(ssh-ed25519|ssh-rsa) ' "$KEY_FILE" || die "公钥要以 ssh-ed25519 或 ssh-rsa 开头"
 WANTED_KEY=$(awk '{print $1" "$2; exit}' "$KEY_FILE")
 
+USER_DATA="$ROOT_DIR/src/common/gpu_probe.sh"
+if [ -n "$USER_DATA_FILE" ]; then
+  command -v python3 >/dev/null || die "USER_DATA_FILE 需要 python3"
+  USER_DATA="$BUILD_DIR/userdata"
+  python3 "$ROOT_DIR/src/common/userdata.py" "$USER_DATA_FILE" >"$USER_DATA" || die "启动脚本不能用: $USER_DATA_FILE"
+fi
+PROFILE_NAME=""
+if [ -n "$INSTANCE_PROFILE_ROLE" ]; then
+  PROFILE_NAME=$(first aws iam list-instance-profiles-for-role --role-name "$INSTANCE_PROFILE_ROLE" --query 'InstanceProfiles[0].InstanceProfileName' --output text) \
+    || die "读不到角色 $INSTANCE_PROFILE_ROLE"
+  [ -n "$PROFILE_NAME" ] || die "角色 $INSTANCE_PROFILE_ROLE 没有实例配置文件（instance profile），先为它创建一个"
+  admin=$(first aws iam list-attached-role-policies --role-name "$INSTANCE_PROFILE_ROLE" --query "AttachedPolicies[?PolicyName=='AdministratorAccess'].PolicyName | [0]" --output text)
+  [ -z "$admin" ] || log "注意：实例角色 $INSTANCE_PROFILE_ROLE 带 AdministratorAccess，GPU 实例上的程序和控制台操作者都能用到这个权限"
+fi
+
 # 容量预留偏好：none 时以后能给单台运行中的实例建定向预留；实测 eu-north-1 不允许改运行中实例，用 open
 OPEN_RESERVATION_REGIONS="${OPEN_RESERVATION_REGIONS-eu-north-1}"
 preference_of() { case " $OPEN_RESERVATION_REGIONS " in *" $1 "*) echo open ;; *) echo none ;; esac; }
 
 template_data() { # 安全组 根设备名 预留偏好
-  jq -nc --arg ami "resolve:ssm:$AMI_SSM_PARAM" --arg sg "$1" --arg key "$KEY_NAME" --arg root "$2" --argjson gb "$ROOT_VOLUME_GB" \
-    --arg pref "$3" --rawfile probe "$ROOT_DIR/src/common/gpu_probe.sh" '
-    {ImageId:$ami, KeyName:$key, SecurityGroupIds:[$sg], UserData:($probe|@base64),
+  jq -nc --arg ami "resolve:ssm:$AMI_SSM_PARAM" --arg sg "$1" --arg key "$KEY_NAME" --arg root "$2" --arg pref "$3" \
+    --argjson gb "$ROOT_VOLUME_GB" --arg type "$ROOT_VOLUME_TYPE" --arg iops "$ROOT_VOLUME_IOPS" --arg throughput "$ROOT_VOLUME_THROUGHPUT" \
+    --arg kms "$EBS_KMS_KEY_ALIAS" --arg profile "$PROFILE_NAME" --rawfile userdata "$USER_DATA" --argjson tags "$(tag_list)" '
+    {ImageId:$ami, KeyName:$key, SecurityGroupIds:[$sg], UserData:($userdata|@base64),
      CapacityReservationSpecification:{CapacityReservationPreference:$pref},
      MetadataOptions:{HttpTokens:"required", HttpPutResponseHopLimit:2},
-     BlockDeviceMappings:[{DeviceName:$root, Ebs:{VolumeSize:$gb, VolumeType:"gp3", Encrypted:true, DeleteOnTermination:true}}],
-     TagSpecifications:[{ResourceType:"instance", Tags:[{Key:"app",Value:"gpu-hunter"}]},
-                        {ResourceType:"volume", Tags:[{Key:"app",Value:"gpu-hunter"}]}]}'
+     BlockDeviceMappings:[{DeviceName:$root, Ebs:({VolumeSize:$gb, VolumeType:$type, Encrypted:true, DeleteOnTermination:true}
+       + (if $iops != "" then {Iops:($iops|tonumber)} else {} end)
+       + (if $throughput != "" then {Throughput:($throughput|tonumber)} else {} end)
+       + (if $kms != "" then {KmsKeyId:$kms} else {} end))}],
+     TagSpecifications:[{ResourceType:"instance", Tags:$tags}, {ResourceType:"volume", Tags:$tags}]}
+    + (if $profile != "" then {IamInstanceProfile:{Name:$profile}} else {} end)'
 }
 
 key_pair() { # 区域。公钥变了就换掉（只换本平台建的）
@@ -60,8 +79,12 @@ compute_region() {
   fi
 
   key_pair "$r"
+  if [ -n "$EBS_KMS_KEY_ALIAS" ]; then
+    quiet_exists aws kms describe-key --region "$r" --key-id "$EBS_KMS_KEY_ALIAS" || die "$r 没有 KMS 密钥 ${EBS_KMS_KEY_ALIAS}（每个部署区域都要有）"
+  fi
 
-  if quiet_exists aws ec2 describe-launch-templates --region "$r" --launch-template-names "$name"; then skip "启动模板 $name"
+  if quiet_exists aws ec2 describe-launch-templates --region "$r" --launch-template-names "$name"; then
+    skip "启动模板 ${name}（不修改；根盘、启动脚本、实例角色在控制台的启动模板页改）"
   else
     # 根卷要挂在镜像自己的根设备名上（Ubuntu 是 /dev/sda1，Amazon Linux 是 /dev/xvda），写错会多出一块盘
     ami=$(aws ssm get-parameter --region "$r" --name "$AMI_SSM_PARAM" --query Parameter.Value --output text) || die "$r 读不到镜像参数 $AMI_SSM_PARAM"
@@ -74,7 +97,7 @@ EOF
       aws ec2 create-launch-template --region "$r" --launch-template-name "$name" --launch-template-data "$(template_data "$sg" "$root" "$(preference_of "$r")")" \
         --tag-specifications "$(tags_spec launch-template "$name")" >/dev/null
       did "启动模板 $name"
-    else plan "创建启动模板 ${name}（根盘 ${ROOT_VOLUME_GB}GB）"; fi
+    else plan "创建启动模板 ${name}（根盘 ${ROOT_VOLUME_GB}GB ${ROOT_VOLUME_TYPE}${EBS_KMS_KEY_ALIAS:+，密钥 $EBS_KMS_KEY_ALIAS}${PROFILE_NAME:+，实例角色 $PROFILE_NAME}${USER_DATA_FILE:+，启动脚本 $USER_DATA_FILE}）"; fi
   fi
 
   put_lambda "$r" gpu-hunter-worker "$BUILD_DIR/worker.zip" "arn:aws:iam::$A:role/gpu-hunter-worker-role" "$WORKER_ENV" 90 256
@@ -89,7 +112,7 @@ EOF
     did "更新状态机"
   elif [ "$APPLY" -eq 1 ]; then
     retry aws stepfunctions create-state-machine --region "$r" --name gpu-hunter-loop --definition "$def" \
-      --role-arn "arn:aws:iam::$A:role/gpu-hunter-sfn-role" --type STANDARD --tags "key=app,value=$APP" >/dev/null
+      --role-arn "arn:aws:iam::$A:role/gpu-hunter-sfn-role" --type STANDARD --tags "$(tag_list | jq -c 'map({key:.Key, value:.Value})')" >/dev/null
     did "状态机 gpu-hunter-loop"
   else plan "创建状态机 gpu-hunter-loop"; fi
 }

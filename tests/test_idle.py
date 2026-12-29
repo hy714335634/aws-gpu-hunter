@@ -30,6 +30,14 @@ class EvaluateTest(unittest.TestCase):
         """spec: [(分钟, 利用率), ...]"""
         return idle.parse("\n".join(line(self.base + m * 60, u) for m, u in spec))
 
+    def test_forged_probe_values_are_ignored(self):
+        line = "GPUH1 t=1700000000 u={} m=1 p=1 end"
+        self.assertEqual(idle.parse(line.format("9" * 39)), [])
+        self.assertEqual(idle.parse(line.format(",".join(["1"] * 200))), [])
+        future = idle.parse("GPUH1 t=9999999999 u=99 m=1 p=1 end")
+        result = idle.evaluate(None, future, 1700000000, idle.DEFAULTS, 1699999000)
+        self.assertIsNone(result["sample_at"])
+
     def test_parse_skips_cut_lines(self):
         text = "H1 t=1790000000 u=1 m=1 p=0 end\nGPUH1 t=1790000060 nogpu end\nGPUH1 t=1790000120 u=3,-1 m=4,0 p=2 end\nGPUH1 t=1790000180 u=9"
         found = idle.parse(text)

@@ -13,7 +13,8 @@ Talk to the user in their language. Run commands from the repository root.
 
 - Change nothing in AWS before the user has confirmed the account ID and the dry-run plan.
 - Never submit a capacity request, launch an instance, create a Capacity Reservation, request a quota, enable a Region or run
-  `destroy.sh` without explicit approval. When asking to approve anything that costs money, state the hourly price.
+  `destroy.sh` without explicit approval. When asking to approve anything that costs money, state the hourly price. A NAT
+  gateway (`NAT_GATEWAY=yes`) costs about US$0.05 per hour per Region in us-east-1, plus US$0.045 per GB.
 - Never commit `deploy/config.env`, `deploy/out/` or credentials. Never print secrets.
 - Values in examples (account `222222222222`, the sample IP addresses) are placeholders. Do not use them as the user's values.
 
@@ -39,18 +40,29 @@ Ask for all of them in one message, show the defaults, and accept "use the defau
 | Regions to acquire capacity in | `REGIONS` | empty: every supported Region enabled in the account |
 | VPC address range (a /18) | `VPC_CIDR` | `10.200.0.0/18` |
 | Control-plane Region | `CONTROL_REGION` | `us-east-1` |
-| Bastion source IP or CIDR for SSH | `BASTION_CIDR` | empty: no SSH rule yet |
+| Bastion source IPs or CIDRs for SSH | `BASTION_CIDR` | empty: no SSH rule yet |
+| Internet egress through a NAT gateway per Region | `NAT_GATEWAY` | `no` (billed when `yes`) |
 | Notification email addresses | `NOTIFY_EMAILS` | none |
 | Where the console runs | `CONSOLE_INSTANCE_ID` | empty: locally with `run-local.sh` |
 | Root volume size (GiB) | `ROOT_VOLUME_GB` | `300` |
+| IAM role or user that will run the console locally | `CONSOLE_OPERATOR_ARNS` | the caller's role ARN, if they use the local console |
+| Cost allocation tags | `EXTRA_TAGS` | none |
+| Permissions boundary required for IAM roles | `PERMISSIONS_BOUNDARY` | none |
 
-Also ask how many instances per Region they need (default 4). It is used for the quota request.
+Also ask how many instances per Region they need (default 4). It is used for the quota request. Other settings in
+`deploy/config.env.example` (volume type, KMS key, startup script, instance role, idle detection and request defaults) have
+defaults; raise them only if the user needs them.
 
 Check before writing the file:
 
 - `VPC_CIDR` must not overlap the bastion VPC or any network the user will peer with. If unsure, ask for the bastion
-  VPC's CIDR. Changing it after deployment requires removing the Regions first.
-- Instance types outside the `g`, `p`, `trn`, `inf` and `dl` families also need `ALLOWED_FAMILIES`.
+  VPC's CIDR. Changing it after deployment requires removing the Regions first. It cannot be in 10.0.0.0/16 or
+  172.31.0.0/16.
+- IAM allows launching only the families of `INSTANCE_TYPES`. To add other types in the console later, list every family in
+  `ALLOWED_FAMILIES`.
+- Find the caller's IAM role ARN for `CONSOLE_OPERATOR_ARNS` with `aws iam get-role --role-name <name>` (SSO roles have a
+  path). The local console does not work without it.
+- A custom AMI and its snapshots need the tag `app=gpu-hunter`, or launches are denied.
 - The quota helper covers the "Running On-Demand G and VT instances" quota only (192 vCPUs per g7e/g7 48xlarge).
   Other families need their own quota.
 
@@ -80,7 +92,8 @@ that exact action. Quota approval can take days; deployment does not have to wai
 ```
 
 Summarize the plan: account, Regions, VPC range, control Region, what gets created (IAM roles; per Region a VPC, Lambda,
-Step Functions state machine and launch template; a DynamoDB table and SNS topic) and the cost. After approval:
+Step Functions state machine and launch template, plus a public subnet and NAT gateway if enabled; a DynamoDB table and SNS
+topic) and the cost. After approval:
 
 ```bash
 ./deploy/deploy.sh --apply
@@ -102,7 +115,8 @@ No capacity is requested until someone submits a task in the console. A task lau
 
 ## Update
 
-Pull the latest code and rerun `./deploy/deploy.sh --apply`. Keep `VPC_CIDR` and `CONTROL_REGION` unchanged.
+Pull the latest code and rerun `./deploy/deploy.sh --apply`. Keep `VPC_CIDR` and `CONTROL_REGION` unchanged. When upgrading
+from a version without `NAT_GATEWAY`, check the upgrade notes in [docs/deployment.md](docs/deployment.md#update) first.
 
 ## Tear down
 
@@ -123,5 +137,6 @@ The state table is backed up to `deploy/out/` first.
 | `VpcLimitExceeded` | Delete an unused VPC or raise the quota, then rerun |
 | `VcpuLimitExceeded` during acquisition | Request the G/VT quota (step 4) |
 | Region skipped as not enabled | `enable-regions`, then rerun the deploy |
+| Console check 操作员角色 fails | Add the user's role to `CONSOLE_OPERATOR_ARNS`, then `./deploy/01-iam.sh --apply` |
 | CloudShell session ended mid-deploy | Run the same command again |
-| Default EBS encryption uses a customer managed key | Grant `gpu-hunter-worker-role` permission to use the key |
+| Default EBS encryption uses a customer managed key | Set `EBS_KMS_KEY_ALIAS` to its alias and redeploy |

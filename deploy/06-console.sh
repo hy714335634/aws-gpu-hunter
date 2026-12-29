@@ -45,7 +45,7 @@ bind_profile() { # 给控制台实例挂 gpu-hunter-console 实例配置文件
         sleep 10
       else plan "给 ${INSTANCE_ID} 绑定实例配置文件 gpu-hunter-console"; fi ;;
     # 实例已经有别的角色时不替换，避免影响上面的其他程序
-    *) die "${INSTANCE_ID} 已绑定 ${current}。给那个角色加上 gpu-hunter-console-role 同样的权限（以及 AmazonSSMManagedInstanceCore），或换一台实例" ;;
+    *) die "${INSTANCE_ID} 已绑定 ${current}。控制台要用本平台的实例角色，先解除原角色，或换一台实例" ;;
   esac
 }
 
@@ -58,7 +58,7 @@ GPU_HUNTER_MODE=cloud
 TABLE_NAME=$TABLE_NAME
 TABLE_REGION=$CONTROL_REGION
 AWS_DEFAULT_REGION=$CONTROL_REGION
-CONTROL_ROLE_ARN=arn:aws:iam::$A:role/gpu-hunter-control
+CONTROL_ROLE_ARN=arn:aws:iam::$A:role/gpu-hunter-console-control
 TOKEN_PARAM=/gpu-hunter/api-token
 GPU_HUNTER_BIND=${CONSOLE_BIND:-127.0.0.1}
 GPU_HUNTER_PORT=${CONSOLE_PORT:-8080}
@@ -89,9 +89,11 @@ install_over_ssm() {
     else aws s3api create-bucket --bucket "$bucket" --region "$CREGION" --create-bucket-configuration "LocationConstraint=$CREGION" >/dev/null; fi
     aws s3api put-public-access-block --bucket "$bucket" --region "$CREGION" \
       --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
-    aws s3api put-bucket-tagging --bucket "$bucket" --region "$CREGION" --tagging "TagSet=[{Key=app,Value=$APP}]"
+    aws s3api put-bucket-tagging --bucket "$bucket" --region "$CREGION" --tagging "$(tag_list | jq -c '{TagSet:.}')"
     did "存放安装包的桶 $bucket"
   fi
+  aws s3api put-bucket-policy --bucket "$bucket" --region "$CREGION" --policy "$(jq -nc --arg b "arn:aws:s3:::$bucket" \
+    '{Version:"2012-10-17",Statement:[{Sid:"TlsOnly",Effect:"Deny",Principal:"*",Action:"s3:*",Resource:[$b,($b+"/*")],Condition:{Bool:{"aws:SecureTransport":"false"}}}]}')"
   stage_files "$STAGE/bundle"
   COPYFILE_DISABLE=1 tar --no-xattrs -czf "$STAGE/console.tar.gz" -C "$STAGE/bundle" .
   key="console/$(date +%Y%m%d%H%M%S).tar.gz"

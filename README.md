@@ -45,7 +45,7 @@ asked for, notifies you, and lets you lock each instance with an On-Demand Capac
 | **Notifications** | Amazon SNS email and chat webhooks (Feishu/Lark, WeCom, DingTalk, Slack) |
 | **Quotas** | View and request vCPU quotas from the console |
 | **Configuration as JSON** | Export, edit, review the diff, import |
-| **Private by default** | No public IP addresses, no long-lived access keys, scoped IAM roles |
+| **Private by default** | Instances in private subnets without public IPs, optional NAT egress, least-privilege IAM roles, no access keys |
 
 ## Screenshots
 
@@ -108,7 +108,7 @@ Run in [AWS CloudShell](https://aws.amazon.com/cloudshell/) of the account that 
 ```bash
 git clone https://github.com/hy714335634/aws-gpu-hunter.git
 cd aws-gpu-hunter
-cp deploy/config.env.example deploy/config.env   # set ACCOUNT_ID and PUBLIC_KEY
+cp deploy/config.env.example deploy/config.env   # set ACCOUNT_ID, PUBLIC_KEY and CONSOLE_OPERATOR_ARNS (your IAM role)
 ./prepare-regions.sh check --account <ACCOUNT_ID>          # Region status and GPU quotas
 ./deploy/deploy.sh                                # dry run: shows what will be created
 ./deploy/deploy.sh --apply
@@ -121,7 +121,8 @@ Then:
 
 1. Set up VPC peering and routes from your bastion VPC to the VPCs listed in `deploy/out/network-<ACCOUNT_ID>.tsv`.
    The scripts never create or delete peering connections.
-2. Start the console on your machine with `./deploy/run-local.sh`, or install it on an EC2 instance with
+2. Start the console on your machine with `./deploy/run-local.sh` (your IAM role must be listed in
+   `CONSOLE_OPERATOR_ARNS`, administrators included), or install it on an EC2 instance with
    `./deploy/06-console.sh --instance-id <id> --apply` and reach it through SSM port forwarding.
 3. Under **设置 → 导入和导出配置** (Settings, Import and export), import
    [`configs/g7e-g7-global.json`](configs/g7e-g7-global.json) if you want the G7e/G7 worldwide profile.
@@ -144,14 +145,26 @@ Set in `deploy/config.env` (git-ignored). Only `ACCOUNT_ID` and `PUBLIC_KEY` are
 |---|---|---|
 | `INSTANCE_TYPES` | `g7e.48xlarge g7.48xlarge` | Instance types added to the catalog; more can be added in the console |
 | `REGIONS` | all enabled supported Regions | Regions to deploy to |
-| `VPC_CIDR` | `10.200.0.0/18` | Address range the per-Region VPCs are cut from. Must not overlap your bastion VPC |
 | `CONTROL_REGION` | `us-east-1` | Region of the DynamoDB table, controller and SNS topic |
-| `BASTION_CIDR` | empty | The only source allowed to SSH to the GPU instances |
-| `NOTIFY_EMAILS` | empty | Email addresses subscribed to the notification topic |
-| `ALLOWED_FAMILIES` | `g*.* p*.* trn*.* inf*.* dl*.*` | Instance families IAM allows the launcher to start |
-| `ROOT_VOLUME_GB` | `300` | Root volume size |
+| `VPC_CIDR` | `10.200.0.0/18` | Address range the per-Region VPCs are cut from. Must not overlap your bastion VPC |
+| `NAT_GATEWAY` | `no` | `yes`: a public subnet and NAT gateway per Region; private subnets route out through it (billed) |
+| `BASTION_CIDR`, `BASTION_PORTS` | empty, `22` | Sources allowed to reach the GPU instances, and on which ports |
+| `ROOT_VOLUME_GB`, `_TYPE`, `_IOPS`, `_THROUGHPUT` | `300`, `gp3` | Root volume |
+| `EBS_KMS_KEY_ALIAS` | empty | Your KMS key for root volumes |
+| `USER_DATA_FILE` | empty | Startup script run on every instance |
+| `INSTANCE_PROFILE_ROLE` | empty | IAM role attached to GPU instances |
+| `ALLOWED_FAMILIES` | families of `INSTANCE_TYPES` | What IAM allows to launch and reserve |
+| `PERMISSIONS_BOUNDARY` | empty | Permissions boundary on every role |
+| `EXTRA_TAGS` | empty | Tags on created resources and instances, for cost allocation |
+| `LOG_RETENTION_DAYS` | `30` | CloudWatch Logs retention |
+| `NOTIFY_EMAILS`, `NOTIFY_TOPIC_ARNS` | empty | Email subscribers, and extra SNS topics the platform may publish to |
+| `POLL_INTERVAL_SECONDS`, `MAX_COUNT_PER_TYPE`, `DEFAULT_EXPIRE_HOURS` | `30`, `8`, `0` | Request defaults |
+| `IDLE_DETECTION`, `IDLE_THRESHOLD_PERCENT`, `IDLE_MINUTES` | `yes`, `5`, `60` | GPU idle alerts |
+| `CONSOLE_OPERATOR_ARNS` | empty | IAM roles or users allowed to run the console locally |
 
-All keys are documented in [`deploy/config.env.example`](deploy/config.env.example).
+Root volume, key, startup script and instance role are written into the launch template when it is first created in a
+Region; change them later in the console. All keys are documented in
+[`deploy/config.env.example`](deploy/config.env.example).
 
 ## Which kind of Capacity Reservation?
 
@@ -168,19 +181,30 @@ instances, not G7e or G7 (as of December 2026). If it offers the instance type y
 - **GPU instances:** On-Demand price from launch until you release them, for example `g7e.48xlarge` at US$33.14 per hour in
   us-east-1 (December 2026).
 - **Capacity Reservations:** billed at the On-Demand price until cancelled or expired, whether or not an instance uses them.
+- **NAT gateways** (only with `NAT_GATEWAY=yes`): in us-east-1, US$0.045 per hour plus US$0.005 for the public IPv4
+  address, about US$37 per Region per month, plus US$0.045 per GB. Tokyo charges US$0.062 per hour and per GB. S3 traffic
+  in the same Region keeps using the free gateway endpoint.
 
 ## Security
 
-- The launcher role can only start the allowed instance families, into subnets, security groups and launch templates
-  tagged by this project, from Amazon or your own AMIs. The control role can only terminate instances, change launch
-  templates and manage reservations that carry this project's tag. No IAM users or access keys are created.
-- GPU instances get no public IP (no internet gateway is created), accept SSH only from `BASTION_CIDR`, require IMDSv2 and
-  use encrypted root volumes.
-- The local console listens on 127.0.0.1, needs a random key and checks the `Host` header. On EC2 it requires a token
-  stored in SSM Parameter Store and is reached through SSM port forwarding by default. It speaks plain HTTP; do not expose it
-  to the internet.
-- Anyone with console access can change launch template user data and therefore run code on new instances. Treat console
-  access as administrator access.
+- Every component has its own IAM role. Nothing runs with the permissions of whoever deployed it.
+- The launcher can only start the allowed instance types (`ALLOWED_FAMILIES`), into this project's private subnets,
+  security groups and launch templates, from Amazon AMIs or your AMIs tagged `app=gpu-hunter`, without a public IP and
+  without IMDSv1. It cannot change the platform's settings, instance catalog or audit log.
+- EC2 rights are split in two. The controller can create and cancel Capacity Reservations (allowed types, one instance
+  each) but cannot terminate instances or edit launch templates. The console can release instances, edit this project's
+  launch templates and request EC2 vCPU quotas but cannot create reservations.
+- Notifications can only be published to `gpu-hunter-*` topics and the ARNs in `NOTIFY_TOPIC_ARNS`. The console's instance
+  role can read no SSM parameter but its own token, even with the SSM agent policy attached.
+- GPU instances get no public IP, accept traffic only from `BASTION_CIDR` and from each other, require IMDSv2 and use
+  encrypted root volumes. Without NAT no internet gateway is created; with NAT they can reach any internet address.
+  The S3 gateway endpoint has no policy, so even without NAT they can reach any S3 bucket in their Region.
+- The local console listens on 127.0.0.1, needs a random key, checks the `Host` header and acts through
+  `gpu-hunter-operator-role`, not your own permissions. On EC2 it requires a token stored in SSM Parameter Store and is
+  reached through SSM port forwarding by default. It speaks plain HTTP; do not expose it to the internet.
+- Anyone with console access can run code on new instances (launch template user data), use the permissions of
+  `INSTANCE_PROFILE_ROLE` and start instances up to your quota. The operator name in the audit log is self-declared.
+- The deploy scripts need administrator-level credentials, because they create IAM roles and VPCs.
 
 To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
@@ -193,6 +217,10 @@ Verified on a real AWS account in December 2026, using t3 instances:
 - Per-instance Capacity Reservations, including open matching in eu-north-1.
 - GPU idle detection (with a stand-in `nvidia-smi`) and release from the console.
 
+`NAT_GATEWAY` and the other settings added after that run, and the narrower IAM policies, have been checked with unit
+tests, an end-to-end run of the scripts against a local AWS mock, IAM Access Analyzer and the IAM policy simulator, but not
+yet deployed to a real account.
+
 Not yet verified: acquiring real G7e or G7 capacity, their GPU readings and reservations. This tool cannot create capacity;
 how quickly you get GPUs depends on what AWS has available.
 
@@ -203,6 +231,8 @@ Known limitations:
   and weight are not considered. Use the hourly price ceiling to exclude expensive Regions.
 - One AWS account per deployment. me-central-1 and me-south-1 are excluded.
 - Instances are never terminated automatically; release them in the console.
+- With `NAT_GATEWAY=yes` there is one NAT gateway per Region. If its Availability Zone fails, instances in every zone of
+  that Region lose internet access, and traffic from other zones pays cross-AZ transfer.
 
 ## Removing it
 
@@ -212,7 +242,8 @@ Known limitations:
 ```
 
 It refuses to run while instances are running (unless `--terminate-instances`), keeps VPCs that still have peering
-connections, and backs up the state table before deleting it.
+connections (NAT gateways, Elastic IPs and internet gateways are removed anyway), and backs up the state table before
+deleting it.
 
 ## Development
 
