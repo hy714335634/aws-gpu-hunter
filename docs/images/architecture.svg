@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 746" width="1200" height="746" role="img" aria-label="Architecture: a control plane in one Region (console, DynamoDB table, controller, scheduler) and, in every Region, a Step Functions loop with a launcher Lambda, GPU instances and Capacity Reservations. The bastion host is yours and reaches instances over VPC peering.">
+<style>
+text{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;fill:#0f1b2e}
+.h{font-size:15px;font-weight:700}.t{font-size:13.5px;font-weight:650}.s{font-size:12px;fill:#46536b}.lb{font-size:12px;font-weight:600}
+.acct{fill:#e8f5f1;stroke:#b2dacf}.box{fill:#fff;stroke:#bfc9d8;stroke-width:1.2}
+.hl{fill:#fff;stroke:#08705f;stroke-width:1.6}.hl2{fill:#fff;stroke:#6a46b8;stroke-width:1.6}
+path{fill:none}
+.e-ctl{stroke:#2247d6;stroke-width:1.8;stroke-dasharray:7 5}.e-data{stroke:#08705f;stroke-width:3}
+.e-int{stroke:#77839b;stroke-width:1.5}.e-note{stroke:#b06d00;stroke-width:1.8}.e-st{stroke:#6a46b8;stroke-width:1.8}
+</style>
+<defs><marker id="a-ctl" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L9,5 L0,10 Z" style="fill:#2247d6"/></marker><marker id="a-data" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L9,5 L0,10 Z" style="fill:#08705f"/></marker><marker id="a-int" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L9,5 L0,10 Z" style="fill:#77839b"/></marker><marker id="a-note" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L9,5 L0,10 Z" style="fill:#b06d00"/></marker><marker id="a-st" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L9,5 L0,10 Z" style="fill:#6a46b8"/></marker></defs>
+<rect x="0" y="0" width="1200" height="746" style="fill:#fff"/>
+<rect x="196" y="12" width="992" height="680" rx="14" class="acct"/><text class="h" x="214" y="40" text-anchor="start">Capacity account (managed by the scripts)</text>
+<text class="lb" x="214" y="58" text-anchor="start">Control plane (CONTROL_REGION, default us-east-1)</text>
+<rect x="14" y="70" width="150" height="92" rx="9" class="box"/><text class="t" x="89.0" y="103.0" text-anchor="middle">Operators</text><text class="s" x="89.0" y="121.0" text-anchor="middle">submit and track</text><text class="s" x="89.0" y="139.0" text-anchor="middle">copy and release</text>
+<rect x="14" y="330" width="150" height="92" rx="9" class="box"/><text class="t" x="89.0" y="363.0" text-anchor="middle">Bastion host</text><text class="s" x="89.0" y="381.0" text-anchor="middle">yours, outside</text><text class="s" x="89.0" y="399.0" text-anchor="middle">peering and routes</text>
+<rect x="214" y="70" width="180" height="66" rx="9" class="box"/><text class="t" x="304.0" y="99.0" text-anchor="middle">Web console</text><text class="s" x="304.0" y="117.0" text-anchor="middle">EC2 or your laptop</text>
+<rect x="410" y="70" width="180" height="66" rx="9" class="box"/><text class="t" x="500.0" y="99.0" text-anchor="middle">Deploy scripts</text><text class="s" x="500.0" y="117.0" text-anchor="middle">deploy.sh, destroy.sh</text>
+<rect x="214" y="228" width="376" height="96" rx="9" class="hl2"/><text class="t" x="402.0" y="263.0" text-anchor="middle">DynamoDB table (single)</text><text class="s" x="402.0" y="281.0" text-anchor="middle">requests and claims, Region weights, catalog</text><text class="s" x="402.0" y="299.0" text-anchor="middle">nodes, GPU idle data, reservations, audit</text>
+<rect x="214" y="420" width="190" height="76" rx="9" class="hl"/><text class="t" x="309.0" y="445.0" text-anchor="middle">Controller Lambda</text><text class="s" x="309.0" y="463.0" text-anchor="middle">schedule, reserve</text><text class="s" x="309.0" y="481.0" text-anchor="middle">idle check, notify</text>
+<rect x="420" y="420" width="170" height="76" rx="9" class="box"/><text class="t" x="505.0" y="445.0" text-anchor="middle">EventBridge</text><text class="s" x="505.0" y="463.0" text-anchor="middle">every minute,</text><text class="s" x="505.0" y="481.0" text-anchor="middle">self-healing</text>
+<rect x="214" y="528" width="190" height="58" rx="9" class="box"/><text class="t" x="309.0" y="553.0" text-anchor="middle">SNS and chat webhook</text><text class="s" x="309.0" y="571.0" text-anchor="middle">topic set in console</text>
+<rect x="420" y="528" width="170" height="58" rx="9" class="box"/><text class="t" x="505.0" y="553.0" text-anchor="middle">SSM parameters</text><text class="s" x="505.0" y="571.0" text-anchor="middle">token, webhook URL</text>
+<rect x="214" y="610" width="376" height="52" rx="9" class="box"/><text class="t" x="402.0" y="632.0" text-anchor="middle">IAM roles (global)</text><text class="s" x="402.0" y="650.0" text-anchor="middle">control, controller, launcher, state machine</text>
+<rect x="700" y="44" width="470" height="404" rx="12" class="box"/><text class="t" x="716" y="68" text-anchor="start">us-east-1, VPC 10.200.0.0/26</text>
+<rect x="716" y="80" width="214" height="62" rx="9" class="hl"/><text class="t" x="823.0" y="107.0" text-anchor="middle">Launcher Lambda</text><text class="s" x="823.0" y="125.0" text-anchor="middle">queue, claim, launch</text>
+<rect x="940" y="80" width="214" height="62" rx="9" class="hl"/><text class="t" x="1047.0" y="107.0" text-anchor="middle">Step Functions</text><text class="s" x="1047.0" y="125.0" text-anchor="middle">one loop per Region</text>
+<rect x="716" y="156" width="105" height="46" rx="7" class="box"/><text class="t" x="768.5" y="175" text-anchor="middle">Subnet az1</text><text class="s" x="768.5" y="193" text-anchor="middle">10.200.0.0/28</text>
+<rect x="827" y="156" width="105" height="46" rx="7" class="box"/><text class="t" x="879.5" y="175" text-anchor="middle">Subnet az2</text><text class="s" x="879.5" y="193" text-anchor="middle">10.200.0.16/28</text>
+<rect x="938" y="156" width="105" height="46" rx="7" class="box"/><text class="t" x="990.5" y="175" text-anchor="middle">Subnet az3</text><text class="s" x="990.5" y="193" text-anchor="middle">10.200.0.32/28</text>
+<rect x="1049" y="156" width="105" height="46" rx="7" class="box"/><text class="t" x="1101.5" y="175" text-anchor="middle">Subnet az4</text><text class="s" x="1101.5" y="193" text-anchor="middle">10.200.0.48/28</text>
+<rect x="716" y="212" width="438" height="38" rx="9" class="box"/><text class="t" x="935.0" y="236.0" text-anchor="middle">Security group: SSH only from the bastion IP</text>
+<rect x="716" y="260" width="214" height="56" rx="9" class="box"/><text class="t" x="823.0" y="284.0" text-anchor="middle">Launch template</text><text class="s" x="823.0" y="302.0" text-anchor="middle">installs GPU probe</text>
+<rect x="940" y="260" width="214" height="56" rx="9" class="box"/><text class="t" x="1047.0" y="284.0" text-anchor="middle">Route table, S3 endpoint</text><text class="s" x="1047.0" y="302.0" text-anchor="middle">you add peering routes</text>
+<rect x="716" y="330" width="214" height="100" rx="9" class="box"/><text class="t" x="823.0" y="367.0" text-anchor="middle">GPU instance</text><text class="s" x="823.0" y="385.0" text-anchor="middle">no public IP, tagged</text><text class="s" x="823.0" y="403.0" text-anchor="middle">GPU use to serial console</text>
+<rect x="940" y="330" width="214" height="100" rx="9" class="box"/><text class="t" x="1047.0" y="367.0" text-anchor="middle">Capacity Reservation</text><text class="s" x="1047.0" y="385.0" text-anchor="middle">per instance, targeted</text><text class="s" x="1047.0" y="403.0" text-anchor="middle">eu-north-1: open match</text>
+<rect x="700" y="470" width="470" height="30" rx="8" class="box"/><text class="t" x="716" y="490" text-anchor="start">us-west-2, 10.200.3.0/26</text><text class="s" x="1154" y="490" text-anchor="end">g7e and g7</text>
+<rect x="700" y="508" width="470" height="30" rx="8" class="box"/><text class="t" x="716" y="528" text-anchor="start">ap-northeast-1, 10.200.10.0/26</text><text class="s" x="1154" y="528" text-anchor="end">g7e and g7</text>
+<rect x="700" y="546" width="470" height="30" rx="8" class="box"/><text class="t" x="716" y="566" text-anchor="start">eu-south-2, 10.200.37.0/26</text><text class="s" x="1154" y="566" text-anchor="end">g7e and g7, opt-in</text>
+<rect x="700" y="584" width="470" height="30" rx="8" class="box"/><text class="t" x="716" y="604" text-anchor="start">sa-east-1, 10.200.7.0/26</text><text class="s" x="1154" y="604" text-anchor="end">g7 only</text>
+<rect x="700" y="622" width="470" height="30" rx="8" class="box"/><text class="t" x="716" y="642" text-anchor="start">28 more Regions</text><text class="s" x="1154" y="642" text-anchor="end">same layout</text>
+<path class="e-int" d="M164,103 H213" marker-end="url(#a-int)"/>
+<path class="e-int" d="M89,162 V329" marker-end="url(#a-int)"/>
+<path class="e-st" d="M290,136 V227" marker-end="url(#a-st)"/>
+<path class="e-ctl" d="M362,136 V190 H660 V236 H699" marker-end="url(#a-ctl)"/>
+<path class="e-int" d="M590,103 H664 V92 H699" marker-end="url(#a-int)"/>
+<path class="e-int" d="M304,324 V419" marker-end="url(#a-int)"/>
+<path class="e-int" d="M420,458 H405" marker-end="url(#a-int)"/>
+<path class="e-ctl" d="M370,420 V372 H620 V28 H1047 V79" marker-end="url(#a-ctl)"/>
+<path class="e-st" d="M715,111 H640 V276 H591" marker-end="url(#a-st)"/>
+<path class="e-int" d="M939,111 H931" marker-end="url(#a-int)"/>
+<path class="e-int" d="M716,128 H708 V370 H715" marker-end="url(#a-int)"/>
+<path class="e-ctl" d="M340,496 V512 H676 V456 H823 V431" marker-end="url(#a-ctl)"/>
+<path class="e-ctl" d="M823,456 H1047 V431" marker-end="url(#a-ctl)"/>
+<path class="e-note" d="M292,496 V527" marker-end="url(#a-note)"/>
+<path class="e-note" d="M214,557 H180 V140 H165" marker-end="url(#a-note)"/>
+<path class="e-data" d="M89,422 V678 H690 V400 H699" marker-end="url(#a-data)"/>
+<path class="e-data" d="M690,485 V637"/>
+<path class="e-data" d="M690,485 H699" marker-end="url(#a-data)"/>
+<path class="e-data" d="M690,523 H699" marker-end="url(#a-data)"/>
+<path class="e-data" d="M690,561 H699" marker-end="url(#a-data)"/>
+<path class="e-data" d="M690,599 H699" marker-end="url(#a-data)"/>
+<path class="e-data" d="M690,637 H699" marker-end="url(#a-data)"/>
+<text class="lb" x="298" y="184" text-anchor="start">read and write requests</text>
+<text class="lb" x="540" y="184" text-anchor="middle">templates, quotas, release</text>
+<text class="lb" x="312" y="372" text-anchor="start">table stream</text>
+<text class="lb" x="520" y="366" text-anchor="middle">start Region loops</text>
+<text class="lb" x="632" y="210" text-anchor="end">claim, record</text>
+<text class="lb" x="528" y="506" text-anchor="middle">reservations, GPU use</text>
+<text class="lb" x="440" y="674" text-anchor="middle">VPC peering (you set it up), SSH 22</text>
+<path class="e-ctl" d="M196,720 H224"/><text class="s" x="232" y="724" text-anchor="start">control: start loops, templates, node actions</text>
+<path class="e-st" d="M545,720 H573"/><text class="s" x="581" y="724" text-anchor="start">state table</text>
+<path class="e-data" d="M683,720 H711"/><text class="s" x="719" y="724" text-anchor="start">bastion over VPC peering</text>
+<path class="e-note" d="M901,720 H929"/><text class="s" x="937" y="724" text-anchor="start">notifications</text>
+<path class="e-int" d="M1051,720 H1079"/><text class="s" x="1087" y="724" text-anchor="start">internal triggers</text>
+</svg>

@@ -1,0 +1,127 @@
+---
+name: aws-gpu-hunter
+description: Deploy and operate aws-gpu-hunter, which acquires scarce Amazon EC2 GPU capacity across AWS Regions. Use when the user wants to deploy, configure, update or tear down aws-gpu-hunter, or request GPU quota for it. Before changing anything, confirm the target account, instance types, Regions, VPC address range and bastion access with the user, and use the documented defaults for anything they leave open.
+license: MIT
+compatibility: Needs bash, AWS CLI v2, jq and credentials for the target account. AWS CloudShell has all of them.
+---
+
+# Deploy aws-gpu-hunter
+
+Talk to the user in their language. Run commands from the repository root.
+
+## Rules
+
+- Change nothing in AWS before the user has confirmed the account ID and the dry-run plan.
+- Never submit a capacity request, launch an instance, create a Capacity Reservation, request a quota, enable a Region or run
+  `destroy.sh` without explicit approval. When asking to approve anything that costs money, state the hourly price.
+- Never commit `deploy/config.env`, `deploy/out/` or credentials. Never print secrets.
+- Values in examples (account `222222222222`, the sample IP addresses) are placeholders. Do not use them as the user's values.
+
+## 1. Check the environment
+
+```bash
+aws sts get-caller-identity
+aws --version && jq --version
+```
+
+If you cannot run commands with credentials for the target account, give the user the commands to paste into
+AWS CloudShell, and wait for their output.
+
+## 2. Ask for the settings
+
+Ask for all of them in one message, show the defaults, and accept "use the defaults".
+
+| Setting | `config.env` key | Default |
+|---|---|---|
+| AWS account ID | `ACCOUNT_ID` | none: show the caller identity and ask the user to confirm |
+| SSH public key for the GPU instances | `PUBLIC_KEY` | none: required |
+| Instance types to acquire | `INSTANCE_TYPES` | `g7e.48xlarge g7.48xlarge` |
+| Regions to acquire capacity in | `REGIONS` | empty: every supported Region enabled in the account |
+| VPC address range (a /18) | `VPC_CIDR` | `10.200.0.0/18` |
+| Control-plane Region | `CONTROL_REGION` | `us-east-1` |
+| Bastion source IP or CIDR for SSH | `BASTION_CIDR` | empty: no SSH rule yet |
+| Notification email addresses | `NOTIFY_EMAILS` | none |
+| Where the console runs | `CONSOLE_INSTANCE_ID` | empty: locally with `run-local.sh` |
+| Root volume size (GiB) | `ROOT_VOLUME_GB` | `300` |
+
+Also ask how many instances per Region they need (default 4). It is used for the quota request.
+
+Check before writing the file:
+
+- `VPC_CIDR` must not overlap the bastion VPC or any network the user will peer with. If unsure, ask for the bastion
+  VPC's CIDR. Changing it after deployment requires removing the Regions first.
+- Instance types outside the `g`, `p`, `trn`, `inf` and `dl` families also need `ALLOWED_FAMILIES`.
+- The quota helper covers the "Running On-Demand G and VT instances" quota only (192 vCPUs per g7e/g7 48xlarge).
+  Other families need their own quota.
+
+## 3. Write `deploy/config.env`
+
+```bash
+cp deploy/config.env.example deploy/config.env
+```
+
+Change only the values that differ from the defaults. Show the result to the user and get confirmation.
+
+## 4. Quotas and opt-in Regions
+
+```bash
+./prepare-regions.sh check --account <ID> --instances <N> [--region <r> ...]
+./prepare-regions.sh enable-regions --account <ID> [--region <r> ...] --apply
+./prepare-regions.sh request-quota --account <ID> --instances <N> [--region <r> ...] --apply
+```
+
+Without `--apply` they only report. With `--apply` they ask for `yes` on stdin: pipe it only after the user approved
+that exact action. Quota approval can take days; deployment does not have to wait for it.
+
+## 5. Dry run, then apply
+
+```bash
+./deploy/deploy.sh          # lists what would be created
+```
+
+Summarize the plan: account, Regions, VPC range, control Region, what gets created (IAM roles; per Region a VPC, Lambda,
+Step Functions state machine and launch template; a DynamoDB table and SNS topic) and the cost. After approval:
+
+```bash
+./deploy/deploy.sh --apply
+```
+
+All Regions take about 8 to 16 minutes. The script is safe to rerun. Regions that fail (for example
+`VpcLimitExceeded`) are listed at the end and do not block the others.
+
+## 6. After deployment
+
+- Give the user `deploy/out/network-<ID>.tsv` for VPC peering and routes. The scripts never create peering.
+- Start the console: `./deploy/run-local.sh` (add `--profile` if needed), or
+  `./deploy/06-console.sh --instance-id <id> --apply` to install it on an instance.
+- If `INSTANCE_TYPES` is the default, have the user import `configs/g7e-g7-global.json` under
+  Settings > Import and export configuration.
+- Notification email addresses must confirm the SNS subscription.
+
+No capacity is requested until someone submits a task in the console. A task launches real instances at On-Demand prices.
+
+## Update
+
+Pull the latest code and rerun `./deploy/deploy.sh --apply`. Keep `VPC_CIDR` and `CONTROL_REGION` unchanged.
+
+## Tear down
+
+```bash
+./deploy/destroy.sh            # dry run
+./deploy/destroy.sh --apply    # after approval
+```
+
+It refuses while platform instances are running. Use `--terminate-instances` only if the user explicitly wants them
+terminated (it asks for the instance count). VPCs with peering connections are kept unless `--delete-peering` is given.
+The state table is backed up to `deploy/out/` first.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| Credentials belong to another account | Switch profile or fix `ACCOUNT_ID` |
+| `VpcLimitExceeded` | Delete an unused VPC or raise the quota, then rerun |
+| `VcpuLimitExceeded` during acquisition | Request the G/VT quota (step 4) |
+| Region skipped as not enabled | `enable-regions`, then rerun the deploy |
+| CloudShell session ended mid-deploy | Run the same command again |
+| Default EBS encryption uses a customer managed key | Grant `gpu-hunter-worker-role` permission to use the key |

@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GPU 容量管理控制台</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div id="gate" class="gate" hidden></div>
+<div id="app" class="shell" hidden>
+  <aside class="side">
+    <div class="brand">GPU 容量管理</div>
+    <nav class="nav" id="nav" aria-label="主导航"></nav>
+    <div class="who" id="who"></div>
+  </aside>
+  <div class="main">
+    <header class="top">
+      <h1 id="title">总览</h1>
+      <span class="burn" id="burn"></span>
+      <span class="updated" id="updated" aria-live="polite"></span>
+      <button type="button" class="btn danger small" id="stopall">全部暂停</button>
+      <button type="button" class="btn primary" id="newreq">新建任务</button>
+    </header>
+    <main class="page" id="view"></main>
+  </div>
+</div>
+<dialog id="drawer" class="drawer" aria-labelledby="drawer-title"></dialog>
+<dialog id="ask" aria-labelledby="ask-title"></dialog>
+<div id="toasts" aria-live="assertive"></div>
+<noscript><p style="padding:24px">控制台需要启用 JavaScript。</p></noscript>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,29 @@
+"""客户端缓存：全进程共用，线程池不重复建会话（区域多时会吃光 Lambda 内存）。"""
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+
+import fakes  # noqa: F401  设置测试环境变量
+import awsx
+
+
+class ClientCacheTest(unittest.TestCase):
+    def setUp(self):
+        awsx.set_factory(None)
+        awsx.configure(role=None)
+
+    def test_threads_share_one_session_and_client(self):
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            clients = list(pool.map(lambda _: awsx.client("ec2", "us-east-1"), range(32)))
+            sessions = list(pool.map(lambda _: awsx.session(), range(32)))
+        self.assertEqual(len({id(c) for c in clients}), 1)
+        self.assertEqual(len({id(s) for s in sessions}), 1)
+        self.assertIsNot(awsx.client("ec2", "us-west-2"), clients[0])
+
+    def test_switching_profile_or_role_rebuilds_clients(self):
+        first = awsx.client("sns", "us-east-1")
+        awsx.configure(role=None)
+        self.assertIsNot(awsx.client("sns", "us-east-1"), first)
+
+
+if __name__ == "__main__":
+    unittest.main()

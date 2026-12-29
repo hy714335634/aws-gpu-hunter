@@ -1,0 +1,84 @@
+{
+  "Comment": "每个区域一个轮询：按间隔调用实例申请函数，直到返回 done。同一区域只有持有租约的轮询执行任务。",
+  "StartAt": "Tick",
+  "States": {
+    "Tick": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "__WORKER_ARN__",
+        "Payload": {
+          "lease.$": "$.lease",
+          "count.$": "$.count"
+        }
+      },
+      "ResultSelector": {
+        "lease.$": "$.Payload.lease",
+        "count.$": "$.Payload.count",
+        "done.$": "$.Payload.done",
+        "waitSeconds.$": "$.Payload.waitSeconds"
+      },
+      "TimeoutSeconds": 120,
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "Recover"
+        }
+      ],
+      "Next": "Next step"
+    },
+    "Recover": {
+      "Comment": "Lambda 报错时不让执行失败，一分钟后再试。名额占用会在下一次 tick 里核对。",
+      "Type": "Pass",
+      "Parameters": {
+        "lease.$": "$.lease",
+        "count.$": "States.MathAdd($.count, 1)",
+        "done": false,
+        "waitSeconds": 60
+      },
+      "Next": "Next step"
+    },
+    "Next step": {
+      "Type": "Choice",
+      "Choices": [
+        { "Variable": "$.done", "BooleanEquals": true, "Next": "Finished" },
+        { "Variable": "$.count", "NumericGreaterThanEquals": 2000, "Next": "Continue as new" }
+      ],
+      "Default": "Wait"
+    },
+    "Wait": {
+      "Type": "Wait",
+      "SecondsPath": "$.waitSeconds",
+      "Next": "Tick"
+    },
+    "Continue as new": {
+      "Comment": "单次执行的历史上限是 25000 条事件，到 2000 轮就换一个新的执行接着跑。",
+      "Type": "Task",
+      "Resource": "arn:aws:states:::states:startExecution",
+      "Parameters": {
+        "StateMachineArn.$": "$$.StateMachine.Id",
+        "Input": {
+          "lease.$": "$.lease",
+          "count": 0
+        }
+      },
+      "Retry": [
+        { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 5, "MaxAttempts": 6, "BackoffRate": 2 }
+      ],
+      "End": true
+    },
+    "Finished": {
+      "Type": "Succeed"
+    }
+  }
+}

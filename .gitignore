@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
+
+# Deployment configuration and outputs (account IDs, SSH keys, network details)
+deploy/config.env
+deploy/config.*.env
+deploy/out/
+*.tar.gz
+
+# Credentials
+.env
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+
+# Local customer engagement files, never committed
+/customer-poc/

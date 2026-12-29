@@ -1,0 +1,1272 @@
+"""控制台接口。server.py 完成认证后调用 route()。页面关掉不影响申请：这里只读写状态表，
+实际请求由区域循环完成，调度和通知由控制器完成。
+"""
+import fnmatch
+import json
+import logging
+import re
+import secrets
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
+
+from botocore.exceptions import BotoCoreError, ClientError
+
+import awsx
+import catalog as catalogs
+import configio
+import fleet
+import idle
+import reservations
+import store
+import templates
+
+log = logging.getLogger("api")
+STATUSES = ("running", "paused", "satisfied", "cancelled", "expired")
+PRIORITIES = (1, 2, 3)
+LAUNCHABLE = ("g*.*", "p*.*", "trn*.*", "inf*.*", "dl*.*")   # IAM 默认允许的机型，写法同 StringLike
+INSTANCE_ID = re.compile(r"^i-[0-9a-f]{8,17}$")
+_session = {"connected": False, "identity": None, "checks": [], "mode": "local"}
+_cache, _cache_lock = {}, threading.Lock()
+
+
+class Bad(Exception):
+    def __init__(self, message, status=400, detail=None):
+        super().__init__(message)
+        self.status, self.detail = status, detail
+
+
+# ---------------------------------------------------------------- 连接
+def set_mode(mode):
+    _session["mode"] = mode
+
+
+def connect(profile=None, role=None):
+    """用某个 profile（云上是实例角色）连接平台并逐项检查。任何一项失败都如实返回。"""
+    awsx.configure(profile=profile, role=role)
+    checks, identity = [], None
+
+    def check(name, fn):
+        try:
+            detail = fn()
+            checks.append({"name": name, "ok": True, "detail": detail or ""})
+            return True
+        except ClientError as err:
+            checks.append({"name": name, "ok": False, "detail": err.response["Error"]["Code"] + ": " +
+                           err.response["Error"].get("Message", "")[:200]})
+        except (BotoCoreError, Bad, OSError, ValueError) as err:
+            checks.append({"name": name, "ok": False, "detail": str(err)[:300]})
+        return False
+
+    def who():
+        nonlocal identity
+        out = awsx.client("sts", awsx.TABLE_REGION).get_caller_identity()
+        identity = {"account": out["Account"], "arn": out["Arn"]}
+        return out["Arn"]
+
+    connected = check("凭证", who)
+    settings = {}
+
+    def table():
+        nonlocal settings
+        settings = store.settings()
+        if not settings:
+            raise Bad("表里还没有配置，先运行 deploy/deploy.sh --apply")
+        return f"{store.table_name()}（{awsx.TABLE_REGION}）"
+
+    connected = connected and check("状态表", table)
+    if connected:
+        role = role or settings.get("control_role_arn")
+        awsx.configure(profile=profile, role=role)
+
+        def control():
+            if not role:
+                return "没有单独的角色，直接用当前凭证"
+            client = awsx.client("sts", awsx.TABLE_REGION, control=True)
+            return client.get_caller_identity()["Arn"]
+
+        check("EC2 操作角色", control)
+
+        def engine():
+            seen = int(settings.get("watchdog_at") or 0)
+            if not seen:
+                raise Bad("控制器还没有运行过，检查 deploy/02-control.sh")
+            age = store.now() - seen
+            if age > 180:
+                raise Bad(f"控制器已经 {age // 60} 分钟没有运行，定时任务可能被停用了")
+            return f"控制器 {age} 秒前运行过"
+
+        check("自动调度", engine)
+
+        def deployed():
+            found = [c for c in store.regions() if c.get("state_machine_arn")]
+            if not found:
+                raise Bad("没有部署任何区域，运行 deploy/deploy.sh --apply")
+            return f"{len(found)} 个区域可申请"
+
+        check("区域部署", deployed)
+    invalidate()
+    _session.update(connected=connected, identity=identity, checks=checks)
+    return session_view()
+
+
+def session_view():
+    import boto3
+    local = _session["mode"] == "local"
+    return {"mode": _session["mode"], "connected": _session["connected"], "profile": awsx.profile(),
+            "profiles": sorted(boto3.session.Session().available_profiles) if local else [],
+            "identity": _session["identity"], "checks": _session["checks"], "region": awsx.TABLE_REGION}
+
+
+# ---------------------------------------------------------------- 缓存（多人轮询时少读表）
+def cached(name, load, ttl=3):
+    with _cache_lock:
+        hit = _cache.get(name)
+        if hit and time.time() - hit[0] < ttl:
+            return hit[1]
+    value = load()
+    with _cache_lock:
+        _cache[name] = (time.time(), value)
+    return value
+
+
+def invalidate():
+    with _cache_lock:
+        _cache.clear()
+
+
+def regions_():
+    return cached("regions", lambda: {c["region"]: c for c in store.regions()})
+
+
+def catalog_():
+    return cached("catalog", store.catalog)
+
+
+def settings_():
+    return cached("settings", store.settings)
+
+
+def nodes_():
+    return cached("nodes", store.nodes)
+
+
+def live_():
+    return cached("live", store.live_all, ttl=2)
+
+
+def reservations_():
+    """实例 ID → 该节点最近一次容量预留。"""
+    return cached("reservations", lambda: {r["instance_id"]: r for r in store.reservations()})
+
+
+def requests_():
+    return cached("requests", store.list_requests, ttl=2)
+
+
+# ---------------------------------------------------------------- 小工具
+def clean(item):
+    return {k: v for k, v in item.items() if k not in ("pk", "sk", "gsi1pk", "gsi1sk", "ttl")}
+
+
+def jsonable(value):
+    if isinstance(value, Decimal):
+        return int(value) if value == value.to_integral_value() else float(value)
+    if isinstance(value, set):
+        return sorted(value)
+    return str(value)
+
+
+def as_int(value, low, high, name):
+    try:
+        number = int(value)
+        if isinstance(value, bool) or number != float(value):
+            raise ValueError
+    except (TypeError, ValueError):
+        raise Bad(f"{name} 必须是整数")
+    if not low <= number <= high:
+        raise Bad(f"{name} 必须在 {low} 到 {high} 之间")
+    return number
+
+
+def as_price(value):
+    if value in (None, ""):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise Bad("单价上限必须是数字")
+    if not 0 < number < 10000:
+        raise Bad("单价上限不合理")
+    return store.num(number)
+
+
+def as_tags(value):
+    if value in (None, ""):
+        return {}
+    check = configio.Check()
+    check.tags("tags", value)
+    if check.errors:
+        raise Bad(check.errors[0])
+    return value
+
+
+def region_names(value, configs):
+    if value in (None, [], "*", ["*"]):
+        return ["*"]
+    if not isinstance(value, list) or not all(isinstance(r, str) for r in value):
+        raise Bad("regions 必须是区域代码列表")
+    unknown = sorted(set(value) - set(configs))
+    if unknown:
+        raise Bad("这些区域没有部署: " + ", ".join(unknown))
+    return sorted(set(value))
+
+
+def used_vcpus(nodes, catalog):
+    used = {}
+    for node in nodes:
+        if node["state"] in ("terminated", "stopped"):
+            continue
+        item = catalog.get(node["instance_type"], {})
+        key = (node["region"], item.get("quota_code", ""))
+        used[key] = used.get(key, 0) + int(item.get("vcpus", 0))
+    return used
+
+
+def eligibility(need, allowed, cap, configs, catalog, used=None):
+    """每个区域能不能为这个需求出力，以及原因。"""
+    used = used or {}
+    result = []
+    for name, config in sorted(configs.items()):
+        if "*" not in allowed and name not in allowed:
+            continue
+        types, issues = {}, []
+        if not config.get("enabled", True):
+            issues.append("区域已停用")
+        if not config.get("state_machine_arn"):
+            issues.append("区域还没部署")
+        if not (config.get("template") or {}).get("id"):
+            issues.append("没有启动模板")
+        for itype in need:
+            item = catalog.get(itype, {})
+            azs = (item.get("offered") or {}).get(name) or []
+            price = (item.get("prices") or {}).get(name)
+            entry = {"offered": len(azs), "price": price, "ok": False, "why": ""}
+            quota = (config.get("quotas") or {}).get(item.get("quota_code"))
+            vcpus = int(item.get("vcpus") or 0)
+            if quota is not None and vcpus:
+                entry["quota_fits"] = max(0, (int(quota) - used.get((name, item.get("quota_code")), 0)) // vcpus)
+            if not azs:
+                entry["why"] = "无此机型"
+            elif not item.get("enabled", True):
+                entry["why"] = "机型已停用"
+            elif cap is not None and (price is None or price > cap):
+                entry["why"] = "超过单价上限"
+            elif not {s["az_id"] for s in config.get("subnets", [])} & set(azs):
+                entry["why"] = "该可用区没有子网"
+            elif entry.get("quota_fits") == 0:
+                entry["why"] = "配额不足"
+            else:
+                entry["ok"] = True
+            types[itype] = entry
+        ok = not issues and any(t["ok"] for t in types.values())
+        if not any(t["offered"] for t in types.values()) and not issues:
+            continue  # 根本不卖这些机型的区域不列出来
+        result.append({"region": name, "ok": ok, "issues": issues, "types": types})
+    return result
+
+
+def queue_positions(requests):
+    """同一机型前面还有几个任务在申请（优先级高的和提交早的在前）。"""
+    active = sorted((r for r in requests if r["status"] == "running"),
+                    key=lambda r: (int(r.get("priority", 2)), r["created_at"], r["request_id"]))
+    ahead, seen = {}, []
+    for request in active:
+        rid, mine = request["request_id"], set(request.get("regions") or ["*"])
+        for itype, need in request["need"].items():
+            if request["held"].get(itype, 0) >= need:
+                continue
+            count = sum(1 for t, regions in seen if t == itype and ("*" in regions or "*" in mine or regions & mine))
+            ahead.setdefault(rid, {})[itype] = count
+        seen += [(t, mine) for t, n in request["need"].items() if request["held"].get(t, 0) < n]
+    return ahead
+
+
+def request_view(request, queue=None):
+    item = clean(request)
+    item["in_flight"] = {t: max(0, int(n) - int(item["held"].get(t, 0)) - int(item["remaining"].get(t, 0)))
+                         for t, n in item["need"].items()}
+    item["ahead"] = (queue or {}).get(item["request_id"], {})
+    return item
+
+
+def node_view(node, catalog, now):
+    item = clean(node)
+    hours = fleet.node_hours(item, now)
+    spec = catalog.get(item["instance_type"], {})
+    item.update(hours=round(hours, 3), cost=round(hours * float(item.get("price_hour") or 0), 2),
+                gpu=f"{spec['gpu_count']}×{spec.get('gpu_name', '')}" if spec.get("gpu_count") else "",
+                vcpus=spec.get("vcpus", 0))
+    return item
+
+
+def live_view(live, now):
+    if not live:
+        return {"running": False, "state": "idle", "types": {}}
+    running = int(live.get("lease_until") or 0) > now
+    return {"running": running, "state": live.get("state", "idle") if running or live.get("state") == "start_error"
+            else "idle", "types": live.get("types") or {}, "queue": live.get("queue", 0),
+            "last_tick_at": live.get("last_tick_at"), "next_tick_at": live.get("next_tick_at"),
+            "error": live.get("error")}
+
+
+# ---------------------------------------------------------------- 总览
+def overview(query):
+    now = store.now()
+    configs, catalog, lives = regions_(), catalog_(), live_()
+    nodes = [node_view(n, catalog, now) for n in nodes_()]
+    requests = requests_()
+    stats = cached("stats", lambda: store.stats_since(24), ttl=10)
+    alive = [n for n in nodes if n["state"] not in fleet.GONE]
+    spend = 0.0
+    for node in nodes:
+        end = fleet.epoch(node["terminated_at"]) if node.get("terminated_at") else now
+        start = max(fleet.epoch(node["launched_at"]), now - 86400)
+        spend += max(0, end - start) / 3600 * float(node.get("price_hour") or 0)
+    series, totals = {}, {"attempts": 0, "launched": 0, "no_capacity": 0, "throttled": 0}
+    for row in stats:
+        hour, region = row["sk"].split("#", 1)
+        for key, value in row.items():
+            if "|" not in key:
+                continue
+            itype, metric = key.split("|", 1)
+            bucket = series.setdefault(hour, {}).setdefault(itype, {})
+            bucket[metric] = bucket.get(metric, 0) + int(value)
+            if metric in totals:
+                totals[metric] += int(value)
+    hours = [store.stats_hour(now - i * 3600) for i in range(23, -1, -1)]
+    types = sorted(t for t, i in catalog.items() if i.get("enabled", True))
+    per_cell = {}
+    for node in alive:
+        key = (node["region"], node["instance_type"])
+        per_cell[key] = per_cell.get(key, 0) + 1
+    matrix = []
+    # 还有任务缺（或正在开）某机型的区域，才标“申请中”
+    open_requests = [r for r in requests if r["status"] == "running"]
+    for name, config in sorted(configs.items()):
+        cells = {}
+        live = live_view(lives.get(name), now)
+        for itype in types:
+            item = catalog[itype]
+            azs = (item.get("offered") or {}).get(name) or []
+            last = live["types"].get(itype) or {}
+            cells[itype] = {"offered": len(azs), "price": (item.get("prices") or {}).get(name),
+                            "weight": (config.get("weights") or {}).get(itype, 0), "nodes": per_cell.get((name, itype), 0),
+                            "state": last.get("state", ""), "code": last.get("code", ""), "at": last.get("at", ""),
+                            "wanted": any((r["remaining"].get(itype, 0) or r["held"].get(itype, 0))
+                                          and (r["regions"][0] == "*" or name in r["regions"]) for r in open_requests)}
+        if config.get("state_machine_arn") or any(c["offered"] for c in cells.values()):
+            matrix.append({"region": name, "enabled": config.get("enabled", True),
+                           "deployed": bool(config.get("state_machine_arn")), "live": live, "types": cells})
+    problems, grouped = [], {}
+    hunting = any(r["status"] == "running" for r in requests)  # 没有任务时，循环里残留的旧结果不算问题
+    for row in matrix:
+        live = row["live"]
+        if live["state"] == "start_error":
+            problems.append({"level": "error", "text": f"{row['region']} 区域循环启动失败：{live.get('error')}"})
+        for itype, info in live["types"].items():
+            if hunting and live["running"] and info.get("state") in ("quota", "error"):
+                grouped.setdefault((row["region"], info["state"], info.get("code")), []).append(itype)
+    for (region, state, code), found in grouped.items():
+        quota = state == "quota"
+        problems.append({"level": "warn" if quota else "error",
+                         "text": f"{region} {'配额不足' if quota else '配置或权限错误'}：{'、'.join(sorted(found))}（{code}）",
+                         "href": "#/quotas" if quota else "#/templates", "link": "去申请" if quota else "检查模板"})
+    for request in requests:
+        if request["status"] != "running":
+            continue
+        short = {t: n for t, n in request["need"].items() if request["held"].get(t, 0) < n}
+        if short and not any(r["ok"] for r in eligibility(short, request.get("regions") or ["*"],
+                                                         request.get("max_price"), configs, catalog)):
+            problems.append({"level": "error", "request_id": request["request_id"],
+                             "text": f"任务 {request['request_id']} 当前没有任何区域可申请（请检查区域、机型、单价上限和配额）"})
+    settings = settings_()
+    held = reservations_()
+    conf = idle.options(settings)
+    reserved = [r for r in held.values() if r.get("state") == "active"]
+    unused = [r for r in reserved if not r.get("in_use")]
+    for item in unused:
+        problems.append({"level": "error", "text": f"容量预留 {item.get('reservation_id', '')}（{item['instance_type']}，"
+                         f"{item['region']}）空置，仍在计费", "href": "#/nodes/reserved", "link": "处理"})
+    for item in held.values():
+        if item.get("state") == "failed" and item.get("updated_at", "") >= store.iso(now - 86400):
+            problems.append({"level": "warn", "text": f"{item['instance_id']} 容量预留失败：{item.get('message', '')}",
+                             "href": "#/nodes", "link": "查看"})
+    idling = [n for n in alive if n["state"] == "running" and (n.get("probe") or {}).get("state") == "idle"]
+    idle_hourly = round(sum(float(n.get("price_hour") or 0) for n in idling), 2)
+    if idling and conf["enabled"]:
+        problems.append({"level": "warn", "text": f"{len(idling)} 台实例 GPU 闲置超过 {conf['minutes']} 分钟，"
+                         f"合计 ${idle_hourly:.2f}/小时", "href": "#/nodes/idle", "link": "查看"})
+    age = now - int(settings.get("watchdog_at") or 0)
+    failed = settings.get("notify_error")
+    if failed:
+        problems.append({"level": "error", "text": f"通知发不出去（{failed['code']}）：{failed['topic_arn']}",
+                         "href": "#/settings", "link": "换主题"})
+    if settings and age > 180:
+        problems.insert(0, {"level": "error", "text": "控制器超过 3 分钟没有运行，自动调度和通知可能已停止"})
+    running = [r for r in requests if r["status"] == "running"]
+    return {
+        "now": store.iso(now), "types": types,
+        "kpi": {"nodes": len(alive), "vcpus": sum(n["vcpus"] for n in alive),
+                "hourly": round(sum(float(n.get("price_hour") or 0) for n in alive), 2), "spend_24h": round(spend, 2),
+                "active": len(running), "waiting": int(sum(sum(r["remaining"].values()) for r in running)),
+                "loops": sum(1 for r in matrix if r["live"]["running"]), "attempts_24h": totals["attempts"],
+                "launched_24h": totals["launched"], "throttled_24h": totals["throttled"], "watchdog_age": age,
+                "idle": len(idling) if conf["enabled"] else None, "idle_hourly": idle_hourly,
+                "reserved": len(reserved), "reserved_unused": len(unused)},
+        "series": [{"hour": h, "types": series.get(h, {})} for h in hours],
+        "matrix": matrix, "problems": problems[:20],
+        "requests": [request_view(r, queue_positions(requests)) for r in running][:20],
+        "events": [clean(e) for e in cached("events", lambda: store.recent_events(30))],
+    }
+
+
+def summary(query):
+    """顶栏用的几个数，任何页面都在轮询。"""
+    alive = [n for n in nodes_() if n["state"] not in fleet.GONE]
+    running = [r for r in requests_() if r["status"] == "running"]
+    return {"nodes": len(alive), "hourly": round(sum(float(n.get("price_hour") or 0) for n in alive), 2),
+            "active": len(running), "watchdog_age": store.now() - int(settings_().get("watchdog_at") or 0)}
+
+
+# ---------------------------------------------------------------- 任务
+def list_requests(query):
+    requests = requests_()
+    queue = queue_positions(requests)
+    return {"requests": [request_view(r, queue) for r in requests]}
+
+
+def preflight(body):
+    configs, catalog = regions_(), catalog_()
+    need = need_from(body.get("items"), catalog, settings_())
+    allowed = region_names(body.get("regions"), configs)
+    result = eligibility(need, allowed, as_price(body.get("max_price")), configs, catalog,
+                         used_vcpus(nodes_(), catalog))
+    hourly = {}
+    for itype in need:
+        prices = [r["types"][itype]["price"] for r in result if r["ok"] and r["types"][itype]["ok"]
+                  and r["types"][itype]["price"] is not None]
+        if prices:
+            hourly[itype] = [float(min(prices)), float(max(prices))]
+    uncovered = [t for t in need if not any(r["ok"] and r["types"][t]["ok"] for r in result)]
+    return {"regions": result, "usable": sum(1 for r in result if r["ok"]), "uncovered": uncovered, "price": hourly}
+
+
+def need_from(items, catalog, settings):
+    limit = int(settings.get("max_count_per_type") or 8)
+    if not isinstance(items, dict):
+        raise Bad("至少填一个机型的台数")
+    unknown = sorted(t for t in items if t not in catalog or not catalog[t].get("enabled", True))
+    if unknown:
+        raise Bad("机型不在目录里或已停用: " + ", ".join(unknown))
+    need = {t: as_int(n, 0, limit, f"{t} 台数") for t, n in items.items()}
+    need = {t: n for t, n in need.items() if n > 0}
+    if not need:
+        raise Bad("至少填一个机型的台数")
+    return need
+
+
+def create_request(body, actor):
+    owner = str(body.get("owner") or "").strip()
+    if not 1 <= len(owner) <= 64:
+        raise Bad("请填写申请人（64 字以内）")
+    title = str(body.get("title") or "").strip()[:80]
+    configs, catalog, settings = regions_(), catalog_(), settings_()
+    need = need_from(body.get("items"), catalog, settings)
+    allowed = region_names(body.get("regions"), configs)
+    priority = as_int(body.get("priority", 2), 1, 3, "优先级")
+    cap = as_price(body.get("max_price"))
+    check = eligibility(need, allowed, cap, configs, catalog)
+    uncovered = [t for t in need if not any(r["ok"] and r["types"][t]["ok"] for r in check)]
+    if uncovered:
+        raise Bad("当前没有可申请以下机型的区域：" + ", ".join(uncovered) + "（区域、单价上限、子网或配额的限制）", 409)
+    hours = body.get("expire_hours", settings.get("default_expire_hours", 0))
+    hours = as_int(hours or 0, 0, 24 * 30, "有效期小时数")
+    rid = f"r{time.strftime('%m%d%H%M%S', time.gmtime())}-{secrets.token_hex(3)}"
+    created = store.iso_ms()
+    item = {"request_id": rid, "owner": owner, "title": title, "status": "running", "priority": priority,
+            "need": need, "remaining": dict(need), "held": {t: 0 for t in need}, "regions": allowed,
+            "tags": as_tags(body.get("tags")), "created_at": created, "updated_at": created, "created_by": actor}
+    if cap is not None:
+        item["max_price"] = cap
+    if hours:
+        item["expires_at"] = store.now() + hours * 3600
+    if body.get("interval_seconds") not in (None, ""):
+        item["interval_seconds"] = as_int(body["interval_seconds"], 5, 600, "间隔秒数")
+    if body.get("key_name"):
+        item["key_name"] = str(body["key_name"])[:255]
+    store.create_request(item)
+    store.kick("dispatch", request_id=rid)
+    store.audit(actor, "提交任务", rid, ", ".join(f"{t}×{n}" for t, n in need.items()))
+    return {"request_id": rid, "regions": sum(1 for r in check if r["ok"])}
+
+
+def get_meta(rid):
+    meta = store.get_request(rid)
+    if not meta:
+        raise Bad("任务不存在", 404)
+    return meta
+
+
+def request_detail(rid):
+    meta = get_meta(rid)
+    now = store.now()
+    configs, catalog, lives = regions_(), catalog_(), live_()
+    mine = {i["region"]: i for i in store.query(store.req_pk(rid), prefix="RGN#")}
+    allowed = meta.get("regions") or ["*"]
+    rows = []
+    for entry in eligibility(meta["need"], allowed, meta.get("max_price"), configs, catalog):
+        name = entry["region"]
+        own = mine.get(name, {})
+        rows.append(dict(entry, live=live_view(lives.get(name), now), attempts=own.get("attempts", 0),
+                         last_code=own.get("last_code", ""), last_message=own.get("last_message", ""),
+                         last_at=own.get("last_at", "")))
+    nodes = [node_view(n, catalog, now) for n in nodes_() if n.get("request_id") == rid]
+    queue = queue_positions(requests_())
+    return {"request": request_view(meta, queue), "regions": rows, "nodes": nodes,
+            "events": [clean(e) for e in store.request_events(rid)], "now": store.iso(now)}
+
+
+def update_request(rid, body, actor):
+    meta = get_meta(rid)
+    if meta["status"] not in ("running", "paused", "satisfied"):
+        raise Bad("已取消或过期的任务不能修改", 409)
+    configs, catalog, settings = regions_(), catalog_(), settings_()
+    fields, notes = {}, []
+    if "title" in body:
+        fields["title"] = str(body["title"] or "")[:80]
+    if "priority" in body:
+        fields["priority"] = as_int(body["priority"], 1, 3, "优先级")
+        notes.append(f"优先级 {fields['priority']}")
+    if "interval_seconds" in body:
+        value = body["interval_seconds"]
+        fields["interval_seconds"] = None if value in (None, "") else as_int(value, 5, 600, "间隔秒数")
+    if "regions" in body:
+        fields["regions"] = region_names(body["regions"], configs)
+        notes.append("区域 " + ",".join(fields["regions"]))
+    if "max_price" in body:
+        fields["max_price"] = as_price(body["max_price"])
+    if "expire_hours" in body:
+        hours = as_int(body["expire_hours"] or 0, 0, 24 * 30, "有效期小时数")
+        fields["expires_at"] = store.now() + hours * 3600 if hours else None
+    if fields:
+        store.update(store.req_pk(rid), "META", dict(fields, updated_at=store.iso()), must_exist=True)
+    reopened = False
+    if "need" in body:
+        if not isinstance(body["need"], dict):
+            raise Bad("need 必须是 机型→台数")
+        limit = int(settings.get("max_count_per_type") or 8)
+        for itype, value in body["need"].items():
+            if itype not in catalog:
+                raise Bad(f"机型不在目录里: {itype}")
+            count = as_int(value, 0, limit, f"{itype} 台数")
+            if itype not in meta["need"]:
+                if count and not store.add_need_type(rid, itype, count):
+                    raise Bad("任务刚刚变化过，请重试", 409)
+            elif count != meta["need"][itype]:
+                if not store.set_need(rid, itype, count, meta["need"][itype]):
+                    held = int(meta["need"][itype]) - int(meta["remaining"].get(itype, 0))
+                    raise Bad(f"{itype} 最少 {held} 台（已开通和启动中的不能减）", 409)
+            notes.append(f"{itype}→{count}")
+        meta = get_meta(rid)
+        if meta["status"] == "satisfied" and any(meta["held"].get(t, 0) < n for t, n in meta["need"].items()):
+            reopened = store.set_status(rid, "running", ("satisfied",)) is not None
+        elif meta["status"] == "running":
+            store.try_satisfy(rid)
+    store.kick("dispatch", request_id=rid)
+    store.audit(actor, "修改任务", rid, "; ".join(notes))
+    return {"request": request_view(get_meta(rid)), "reopened": reopened}
+
+
+def set_state(rid, action, actor):
+    meta = get_meta(rid)
+    if action == "pause":
+        updated = store.set_status(rid, "paused", ("running",))
+        error = "只有运行中的任务可以暂停"
+    elif action == "resume":
+        if meta.get("expires_at") and store.now() >= int(meta["expires_at"]):
+            raise Bad("任务已过有效期，先改有效期再继续", 409)
+        updated = store.set_status(rid, "running", ("paused",))
+        error = "只有暂停的任务可以继续"
+    else:
+        updated = store.set_status(rid, "cancelled", ("running", "paused"))
+        error = "任务已经结束"
+    if not updated:
+        raise Bad(error, 409)
+    if action == "resume":
+        store.kick("dispatch", request_id=rid)
+    store.audit(actor, {"pause": "暂停任务", "resume": "继续任务", "cancel": "取消任务"}[action], rid)
+    return {"request": request_view(updated)}
+
+
+def stop_all(actor):
+    paused = [r["request_id"] for r in store.active_requests()
+              if store.set_status(r["request_id"], "paused", ("running",))]
+    store.audit(actor, "全部暂停", "", ", ".join(paused))
+    return {"paused": paused}
+
+
+# ---------------------------------------------------------------- 节点
+def reservation_view(item):
+    if not item:
+        return None
+    return {k: item.get(k) for k in ("state", "step", "days", "reservation_id", "match", "end_at", "message",
+                                     "error_code", "attempts", "next_at", "in_use", "unused_since", "requested_at",
+                                     "requested_by", "active_at", "cancel_requested", "log", "price_hour")}
+
+
+def quota_room(nodes, catalog, configs, held):
+    """给运行中的节点建预留还放得下吗：预留建出来时，这台还没算进预留，配额要能再放一台。"""
+    used = used_vcpus(nodes, catalog)
+    for item in held.values():
+        if item.get("state") == "active" and not item.get("in_use"):
+            spec = catalog.get(item["instance_type"], {})
+            key = (item["region"], spec.get("quota_code", ""))
+            used[key] = used.get(key, 0) + int(spec.get("vcpus", 0))
+
+    def fits(node):
+        spec = catalog.get(node["instance_type"], {})
+        quota = ((configs.get(node["region"]) or {}).get("quotas") or {}).get(spec.get("quota_code"))
+        if quota is None or not spec.get("vcpus"):
+            return None
+        return int(quota) - used.get((node["region"], spec.get("quota_code")), 0) >= int(spec["vcpus"])
+    return fits
+
+
+def list_nodes(query):
+    now, catalog = store.now(), catalog_()
+    settings = settings_()
+    raw, held = nodes_(), reservations_()
+    fits = quota_room(raw, catalog, regions_(), held)
+    nodes = []
+    for node in raw:
+        item = node_view(node, catalog, now)
+        item["reservation"] = reservation_view(held.get(node["instance_id"]))
+        if node["state"] == "running" and not reservations.holding(held.get(node["instance_id"])):
+            item["reserve_quota_ok"] = fits(node)
+        nodes.append(item)
+    return {"nodes": nodes, "bastion": configio.settings_view(settings)["bastion"], "idle": idle.options(settings),
+            "now": store.iso(now)}
+
+
+def node_ids(body):
+    ids = body.get("ids")
+    if not isinstance(ids, list) or not ids or len(ids) > 100 or not all(INSTANCE_ID.match(str(i)) for i in ids):
+        raise Bad("实例 ID 列表不合法")
+    return list(dict.fromkeys(ids))
+
+
+def platform_nodes(ids):
+    found = {n["instance_id"]: n for n in store.nodes() if n["instance_id"] in ids}
+    missing = sorted(set(ids) - set(found))
+    if missing:
+        raise Bad("不是本平台管理的节点: " + ", ".join(missing))
+    return found
+
+
+def reserve_nodes(body, actor):
+    """逐台登记容量预留请求，交给控制器推进。"""
+    ids = node_ids(body)
+    days = as_int(body.get("days") or 0, 0, reservations.MAX_DAYS, "有效天数")
+    found, queued, skipped = platform_nodes(ids), [], {}
+    for iid in ids:
+        if found[iid]["state"] != "running":
+            skipped[iid] = "不在运行中"
+        elif reservations.request(found[iid], days, actor) is None:
+            skipped[iid] = "已经有进行中或生效的预留"
+        else:
+            queued.append(iid)
+    if queued:
+        store.kick("reserve", ids=queued)
+        store.audit(actor, "创建容量预留", ", ".join(queued), f"{days} 天后到期" if days else "不设结束时间")
+    return {"queued": queued, "skipped": skipped}
+
+
+def unreserve_nodes(body, actor):
+    ids = node_ids(body)
+    cancelled = [iid for iid in ids if reservations.cancel(iid, actor)]
+    if cancelled:
+        store.kick("reserve", ids=cancelled)
+        store.audit(actor, "取消容量预留", ", ".join(cancelled))
+    return {"cancelled": cancelled}
+
+
+def update_node(iid, body, actor):
+    if not INSTANCE_ID.match(iid) or not store.get_node(iid):
+        raise Bad("节点不存在", 404)
+    fields = {}
+    for name in ("assignee", "note"):
+        if name in body:
+            fields[name] = str(body[name] or "")[:200]
+    if not fields:
+        raise Bad("只能改使用人和备注")
+    node = store.update_node(iid, fields)
+    store.audit(actor, "修改节点", iid, json.dumps(fields, ensure_ascii=False))
+    return {"node": clean(node)}
+
+
+def release_nodes(body, actor):
+    ids = body.get("ids")
+    if not isinstance(ids, list) or not ids or len(ids) > 100 or not all(INSTANCE_ID.match(str(i)) for i in ids):
+        raise Bad("要释放的实例 ID 列表不合法")
+    if body.get("confirm") != len(ids):
+        raise Bad("释放会终止实例且不可恢复，confirm 要等于实例个数")
+    found = {n["instance_id"]: n for n in store.nodes() if n["instance_id"] in ids}
+    missing = sorted(set(ids) - set(found))
+    if missing:
+        raise Bad("不是本平台管理的节点: " + ", ".join(missing))
+    by_region = {}
+    for node in found.values():
+        if node["state"] not in ("terminated", "shutting-down"):
+            by_region.setdefault(node["region"], []).append(node["instance_id"])
+    released, failed = [], {}
+    for name, batch in by_region.items():
+        try:
+            awsx.client("ec2", name, control=True).terminate_instances(InstanceIds=batch)
+        except (ClientError, BotoCoreError) as err:
+            failed[name] = err.response["Error"]["Code"] if isinstance(err, ClientError) else str(err)[:100]
+            continue
+        for iid in batch:
+            store.update_node(iid, {"state": "shutting-down", "released_by": actor, "released_at": store.iso(),
+                                    "terminated_at": store.iso()})
+            if found[iid].get("request_id"):
+                store.event("info", f"{actor} 释放了 {iid}（{found[iid]['instance_type']}，{name}）",
+                            found[iid]["request_id"], name)
+        released += batch
+    store.audit(actor, "释放节点", ", ".join(released), json.dumps(failed, ensure_ascii=False) if failed else "")
+    cancelled = []
+    if released and body.get("cancel_reservation"):
+        cancelled = unreserve_nodes({"ids": released}, actor)["cancelled"]
+    return {"released": released, "failed": failed, "cancelled_reservations": cancelled}
+
+
+def refresh_nodes(actor):
+    changed = fleet.reconcile()
+    idle.check(store.nodes())
+    return {"changed": changed}
+
+
+# ---------------------------------------------------------------- 机型目录和区域
+def get_catalog(query):
+    catalog, configs = catalog_(), regions_()
+    settings = settings_()
+    types = []
+    for name, item in sorted(catalog.items()):
+        prices = [float(p) for p in (item.get("prices") or {}).values()]
+        types.append(dict(clean(item), region_count=len(item.get("offered") or {}),
+                          price_min=min(prices) if prices else None, price_max=max(prices) if prices else None))
+    regions = []
+    for name, config in sorted(configs.items()):
+        view = configio.region_view(config)
+        view.update(region=name, deployed=bool(config.get("state_machine_arn")), vpc_id=config.get("vpc_id", ""),
+                    template=config.get("template") or {}, template_overrides=config.get("template_overrides") or {},
+                    subnets=config.get("subnets", []), launched=config.get("launched") or {},
+                    security_group_id=config.get("security_group_id", ""))
+        regions.append(view)
+    return {"types": types, "regions": regions, "families": list(settings.get("allowed_families") or LAUNCHABLE)}
+
+
+def check_family(itype, families):
+    if not any(fnmatch.fnmatchcase(itype, pattern) for pattern in families):
+        raise Bad(f"{itype} 没有被 IAM 放行（当前放行 {' '.join(families)}）。"
+                  f"在 deploy/config.env 的 ALLOWED_FAMILIES 里加上后重跑 01-iam.sh")
+
+
+def add_types(body, actor):
+    names = body.get("types")
+    if not isinstance(names, list) or not 1 <= len(names) <= 10:
+        raise Bad("types 要填 1 到 10 个机型")
+    names = sorted({str(n).strip().lower() for n in names})
+    families = list(settings_().get("allowed_families") or LAUNCHABLE)
+    for name in names:
+        if not catalogs.TYPE_NAME.match(name):
+            raise Bad(f"机型名不合法: {name}")
+        check_family(name, families)
+    unreachable = []
+    summary = catalogs.discover(names, unreachable)
+    store.audit(actor, "添加或刷新机型", ", ".join(names), json.dumps(summary, ensure_ascii=False))
+    return {"types": summary, "unreachable": unreachable}
+
+
+def update_type(itype, body, actor):
+    if itype not in catalog_():
+        raise Bad("机型不在目录里", 404)
+    unknown = set(body) - {"enabled", "ami"}
+    if unknown:
+        raise Bad("不能修改的字段: " + ", ".join(sorted(unknown)))
+    errors = configio.validate({"format": configio.FORMAT, "version": 1, "instance_types": {itype: body}}, [itype], [])
+    if errors:
+        raise Bad(errors[0])
+    fields = {}
+    if "enabled" in body:
+        fields["enabled"] = body["enabled"]
+    if "ami" in body:
+        fields["ami"] = body["ami"] or None
+    store.update(f"TYPE#{itype}", "CATALOG", fields, must_exist=True)
+    store.kick("dispatch")
+    store.audit(actor, "修改机型", itype, json.dumps(body, ensure_ascii=False))
+    return {"ok": True}
+
+
+def delete_type(itype, actor):
+    if itype not in catalog_():
+        raise Bad("机型不在目录里", 404)
+    users = [r["request_id"] for r in store.list_requests() if r["status"] in store.OPEN_STATUS and itype in r["need"]]
+    if users:
+        raise Bad("这些任务还在用它: " + ", ".join(users), 409)
+    store.delete(f"TYPE#{itype}", "CATALOG")
+    store.audit(actor, "删除机型", itype)
+    return {"ok": True}
+
+
+def update_region(name, body, actor):
+    config = store.region(name)
+    if not config:
+        raise Bad("区域不存在", 404)
+    unknown = set(body) - {"enabled", "weights", "tags", "key_name", "template", "template_overrides"}
+    if unknown:
+        raise Bad("不能修改的字段: " + ", ".join(sorted(unknown)))
+    fields = {"updated_at": store.iso()}
+    if "enabled" in body:
+        if not isinstance(body["enabled"], bool):
+            raise Bad("enabled 必须是布尔值")
+        fields["enabled"] = body["enabled"]
+    if "tags" in body:
+        fields["tags"] = as_tags(body["tags"])
+    if "key_name" in body:
+        value = str(body["key_name"] or "")
+        if len(value) > 255:
+            raise Bad("密钥对名称过长")
+        fields["key_name"] = value or None
+    if "template" in body:
+        fields["template"] = template_choice(body["template"])
+    if "template_overrides" in body:
+        overrides = body["template_overrides"]
+        if not isinstance(overrides, dict):
+            raise Bad("template_overrides 必须是对象")
+        fields["template_overrides"] = {t: template_choice(v) for t, v in overrides.items() if v}
+    weights = body.get("weights")
+    if weights is not None:
+        if not isinstance(weights, dict) or set(weights) - set(catalog_()):
+            raise Bad("权重只能按目录里的机型填写")
+        for itype, value in weights.items():
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
+                raise Bad("权重必须是 0 到 1 之间的数")
+    store.update(f"REGION#{name}", "CONFIG", fields, must_exist=True)
+    for itype, value in (weights or {}).items():
+        store.set_weight(name, itype, value)
+    store.kick("dispatch")
+    store.audit(actor, "修改区域", name, json.dumps(body, ensure_ascii=False))
+    return {"ok": True}
+
+
+def template_choice(value):
+    if not isinstance(value, dict) or not re.match(r"^lt-[0-9a-f]+$", str(value.get("id", ""))):
+        raise Bad("模板要给出 lt- 开头的 ID")
+    check = configio.Check()
+    check.version("version", value.get("version", "$Default"))
+    if check.errors:
+        raise Bad(check.errors[0])
+    return {"id": value["id"], "name": str(value.get("name", ""))[:128], "version": str(value.get("version", "$Default"))}
+
+
+# ---------------------------------------------------------------- 启动模板
+def deployed_regions():
+    return sorted(n for n, c in regions_().items() if c.get("vpc_id"))
+
+
+def parallel(names, fn):
+    def run(name):
+        try:
+            return name, fn(name), None
+        except ClientError as err:
+            return name, None, err.response["Error"]["Code"]
+        except (BotoCoreError, templates.Invalid) as err:
+            return name, None, str(err)[:200]
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return list(pool.map(run, names))
+
+
+def list_templates(query):
+    configs = regions_()
+    rows = []
+    for name, found, error in parallel(deployed_regions(),
+                                       lambda n: templates.list_templates(awsx.client("ec2", n, control=True))):
+        config = configs[name]
+        rows.append({"region": name, "templates": found or [], "error": error, "selected": config.get("template") or {},
+                     "overrides": config.get("template_overrides") or {}})
+    return {"regions": rows}
+
+
+def known_region(name):
+    if name not in deployed_regions():
+        raise Bad("区域没有部署", 404)
+    return awsx.client("ec2", name, control=True)
+
+
+def template_versions(name, template_id):
+    ec2 = known_region(name)
+    ssm = awsx.client("ssm", name, control=True)
+    found = templates.versions(ec2, template_id)
+    images = {}
+    for version in found[:10]:
+        image = version["data"]["image_id"]
+        if image and image not in images:
+            try:
+                images[image] = templates.image_info(ec2, ssm, image)
+            except (ClientError, BotoCoreError, templates.Invalid) as err:
+                images[image] = {"error": str(err)[:200]}
+    for version in found:
+        version["image"] = images.get(version["data"]["image_id"])
+    config = regions_()[name]
+    groups = ec2.describe_security_groups(Filters=[{"Name": "tag:app", "Values": ["gpu-hunter"]}])["SecurityGroups"]
+    keys = ec2.describe_key_pairs()["KeyPairs"]
+    return {"versions": found, "selected": config.get("template") or {},
+            "overrides": config.get("template_overrides") or {},
+            "security_groups": [{"id": g["GroupId"], "name": g["GroupName"]} for g in groups],
+            "key_pairs": sorted(k["KeyName"] for k in keys)}
+
+
+def apply_template(name, template_id, changes, source, description, set_default, use):
+    ec2 = known_region(name)
+    ssm = awsx.client("ssm", name, control=True)
+    version = templates.new_version(ec2, ssm, template_id, source, changes, description)
+    if set_default:
+        templates.set_default(ec2, template_id, version)
+    config = regions_()[name]
+    selected = config.get("template") or {}
+    if use and selected.get("id") == template_id:
+        wanted = "$Default" if set_default else str(version)
+        store.update(f"REGION#{name}", "CONFIG", {"template": dict(selected, version=wanted)}, must_exist=True)
+    return version
+
+
+def create_template_version(name, template_id, body, actor):
+    changes = body.get("changes")
+    if not isinstance(changes, dict) or not changes:
+        raise Bad("没有任何改动")
+    source = str(body.get("source_version") or "$Default")
+    try:
+        version = apply_template(name, template_id, changes, source, str(body.get("description") or ""),
+                                 bool(body.get("set_default")), bool(body.get("use", True)))
+    except ClientError as err:
+        raise Bad(err.response["Error"].get("Message", err.response["Error"]["Code"]))
+    store.audit(actor, "新建模板版本", f"{name}/{template_id} v{version}", ", ".join(sorted(changes)))
+    return {"version": version}
+
+
+def bulk_templates(body, actor):
+    names = body.get("regions")
+    changes = body.get("changes")
+    if not isinstance(names, list) or not names or set(names) - set(deployed_regions()):
+        raise Bad("regions 必须是已部署区域的列表")
+    if not isinstance(changes, dict) or not changes:
+        raise Bad("没有任何改动")
+    templates.check_changes(changes, bulk=True)
+    configs = regions_()
+
+    def one(name):
+        selected = configs[name].get("template") or {}
+        if not selected.get("id"):
+            raise templates.Invalid("没有选定模板")
+        return apply_template(name, selected["id"], changes, selected.get("version") or "$Default",
+                              str(body.get("description") or "批量修改"), bool(body.get("set_default", True)),
+                              bool(body.get("use", True)))
+
+    results = parallel(names, one)
+    done = {n: v for n, v, e in results if not e}
+    failed = {n: e for n, v, e in results if e}
+    store.audit(actor, "批量修改模板", ", ".join(sorted(done)), ", ".join(sorted(changes)))
+    return {"versions": done, "failed": failed}
+
+
+def set_default_version(name, template_id, body, actor):
+    version = as_int(body.get("version"), 1, 100000, "版本号")
+    templates.set_default(known_region(name), template_id, version)
+    store.audit(actor, "设置默认模板版本", f"{name}/{template_id}", f"v{version}")
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- 配额
+def quota_table(query):
+    configs, catalog = regions_(), catalog_()
+    used = used_vcpus(nodes_(), catalog)
+    codes = {}
+    for itype, item in catalog.items():
+        codes.setdefault(item.get("quota_code", ""), []).append(itype)
+    labels = {code: label for code, label in catalogs.QUOTAS.values()}
+    rows = []
+    for name, config in sorted(configs.items()):
+        if not config.get("vpc_id"):
+            continue
+        quotas = config.get("quotas") or {}
+        entries = {}
+        for code, types in codes.items():
+            if not any(name in (catalog[t].get("offered") or {}) for t in types):
+                continue
+            value = quotas.get(code)
+            entries[code] = {"value": value, "used": used.get((name, code), 0), "fits": {
+                t: None if value is None else int((int(value) - used.get((name, code), 0)) // int(catalog[t]["vcpus"] or 1))
+                for t in types if name in (catalog[t].get("offered") or {})}}
+        rows.append({"region": name, "quotas": entries, "checked_at": config.get("quotas_at", "")})
+    return {"codes": [{"code": c, "label": labels.get(c, c), "types": sorted(t),
+                       "vcpus": {x: catalog[x].get("vcpus") for x in t}} for c, t in sorted(codes.items()) if c],
+            "regions": rows}
+
+
+def refresh_quota(actor):
+    count = fleet.refresh_quotas()
+    return {"regions": count}
+
+
+def quota_history(name, query):
+    code = (query.get("code") or [""])[0]
+    if not re.match(r"^L-[0-9A-F]{8}$", code):
+        raise Bad("配额代码不合法")
+    known_region(name)
+    client = awsx.client("service-quotas", name, control=True)
+    found = client.list_requested_service_quota_change_history_by_quota(ServiceCode="ec2", QuotaCode=code)
+    return {"requests": [{"status": r["Status"], "value": r["DesiredValue"], "case": r.get("CaseId", ""),
+                          "at": r["Created"].isoformat() if r.get("Created") else ""}
+                         for r in found.get("RequestedQuotas", [])]}
+
+
+def request_quota(name, body, actor):
+    known_region(name)
+    code = str(body.get("code", ""))
+    if code not in {c for c, _ in catalogs.QUOTAS.values()}:
+        raise Bad("配额代码不合法")
+    value = as_int(body.get("value"), 1, 100000, "目标 vCPU")
+    client = awsx.client("service-quotas", name, control=True)
+    try:
+        out = client.request_service_quota_increase(ServiceCode="ec2", QuotaCode=code, DesiredValue=float(value))
+    except ClientError as err:
+        raise Bad(err.response["Error"].get("Message", err.response["Error"]["Code"]), 409)
+    status = out["RequestedQuota"]["Status"]
+    store.audit(actor, "申请配额", f"{name}/{code}", f"{value} vCPU, {status}")
+    return {"status": status, "case": out["RequestedQuota"].get("CaseId", "")}
+
+
+# ---------------------------------------------------------------- 设置、通知、导入导出
+def get_settings(query):
+    settings = settings_()
+    view = configio.settings_view(settings)
+    view.update(last_test=settings.get("last_test"), account=settings.get("account", ""),
+                control_role_arn=settings.get("control_role_arn", ""),
+                allowed_families=list(settings.get("allowed_families") or LAUNCHABLE),
+                watchdog_at=settings.get("watchdog_at"), table=store.table_name())
+    return view
+
+
+def patch_settings(body, actor):
+    errors = configio.validate({"format": configio.FORMAT, "version": 1, "settings": body}, [], [])
+    if errors:
+        raise Bad("; ".join(errors))
+    configio.apply({"settings": body})
+    store.audit(actor, "修改设置", "", json.dumps(body, ensure_ascii=False))
+    invalidate()
+    return get_settings({})
+
+
+def sns_topics(query):
+    region = (query.get("region") or [awsx.TABLE_REGION])[0]
+    if not re.match(r"^[a-z]{2}(-[a-z]+)+-\d$", region):
+        raise Bad("区域代码不合法")
+    sns = awsx.client("sns", region)
+    topics, kwargs = [], {}
+    while len(topics) < 200:
+        resp = sns.list_topics(**kwargs)
+        topics += [t["TopicArn"] for t in resp.get("Topics", [])]
+        if not resp.get("NextToken"):
+            break
+        kwargs["NextToken"] = resp["NextToken"]
+
+    def describe(arn):
+        try:
+            attributes = sns.get_topic_attributes(TopicArn=arn)["Attributes"]
+            return {"arn": arn, "name": arn.split(":")[-1], "subscriptions": int(attributes.get("SubscriptionsConfirmed", 0))}
+        except ClientError:
+            return {"arn": arn, "name": arn.split(":")[-1], "subscriptions": None}
+
+    return {"region": region, "topics": [describe(a) for a in sorted(topics)[:50] if not a.endswith(".fifo")]}
+
+
+def test_notify(body, actor):
+    topic = str(body.get("topic_arn") or "")
+    if topic and not configio.TOPIC.match(topic):
+        raise Bad("不是 SNS 标准主题的 ARN")
+    store.kick("test_notify", topic_arn=topic, actor=actor)
+    return {"queued": True}
+
+
+def export_config(query):
+    return configio.export()
+
+
+def import_config(body, actor):
+    data = body.get("config")
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except ValueError as err:
+            raise Bad(f"不是合法的 JSON：{err}")
+    if not isinstance(data, dict):
+        raise Bad("缺少 config 对象")
+    catalog = store.catalog()
+    deployed = [c["region"] for c in store.regions()]
+    errors = configio.validate(data, catalog, deployed)
+    families = list(store.settings().get("allowed_families") or LAUNCHABLE)
+    for name in data.get("instance_types") or {}:
+        if name not in catalog and catalogs.TYPE_NAME.match(name):
+            try:
+                check_family(name, families)
+            except Bad as err:
+                errors.append(str(err))
+    if errors:
+        return {"valid": False, "errors": errors[:50], "changes": []}
+    changes = [{"path": p, "old": o, "new": n} for p, o, n in configio.diff(data)]
+    skipped = configio.skipped_regions(data, deployed)
+    if not body.get("apply"):
+        return {"valid": True, "errors": [], "changes": changes, "skipped": skipped}
+    added = configio.apply(data)
+    store.kick("dispatch")
+    store.audit(actor, "导入配置", "", f"{len(changes)} 处改动" + (f"，跳过 {len(skipped)} 个未部署区域" if skipped else ""))
+    return {"valid": True, "errors": [], "changes": changes, "skipped": skipped, "applied": True, "added": added}
+
+
+def audit_log(query):
+    return {"entries": [clean(e) for e in store.audit_list()]}
+
+
+def dispatch_now(actor):
+    store.kick("dispatch")
+    return {"queued": True}
+
+
+# ---------------------------------------------------------------- 路由
+GET = {"summary": summary, "overview": overview, "requests": list_requests, "nodes": list_nodes, "catalog": get_catalog,
+       "templates": list_templates, "quotas": quota_table, "settings": get_settings, "export": export_config,
+       "audit": audit_log, "sns/topics": sns_topics,
+       "probe": lambda query: {"script": templates.probe_script()}}
+
+
+def route(method, parts, query, body, actor):
+    path = "/".join(parts)
+    if path == "session":
+        if method == "GET":
+            return 200, session_view()
+        if method == "POST":
+            if _session["mode"] != "local":
+                raise Bad("云上用实例角色，不能切换 profile", 403)
+            name = str(body.get("profile") or "") or None
+            if name and name not in session_view()["profiles"]:
+                raise Bad("本机没有这个 profile", 404)
+            return 200, connect(name)
+    if not _session["connected"]:
+        raise Bad("还没有连接到平台", 409)
+    if method == "GET":
+        if path in GET:
+            return 200, GET[path](query)
+        if len(parts) == 2 and parts[0] == "requests":
+            return 200, request_detail(parts[1])
+        if len(parts) == 3 and parts[0] == "templates":
+            return 200, template_versions(parts[1], parts[2])
+        if len(parts) == 3 and parts[0] == "quotas" and parts[2] == "history":
+            return 200, quota_history(parts[1], query)
+        raise Bad("没有这个接口", 404)
+    result = write(method, parts, body, actor)
+    invalidate()
+    return result
+
+
+def write(method, parts, body, actor):
+    path = "/".join(parts)
+    n = len(parts)
+    if method == "POST":
+        if path == "requests":
+            return 201, create_request(body, actor)
+        if path == "preflight":
+            return 200, preflight(body)
+        if n == 3 and parts[0] == "requests" and parts[2] in ("pause", "resume", "cancel"):
+            return 200, set_state(parts[1], parts[2], actor)
+        if path == "stop-all":
+            return 200, stop_all(actor)
+        if path == "nodes/release":
+            return 200, release_nodes(body, actor)
+        if path == "nodes/reserve":
+            return 200, reserve_nodes(body, actor)
+        if path == "nodes/unreserve":
+            return 200, unreserve_nodes(body, actor)
+        if path == "nodes/refresh":
+            return 200, refresh_nodes(actor)
+        if path == "catalog":
+            return 200, add_types(body, actor)
+        if path == "templates/bulk":
+            return 200, bulk_templates(body, actor)
+        if n == 4 and parts[0] == "templates" and parts[3] == "versions":
+            return 201, create_template_version(parts[1], parts[2], body, actor)
+        if n == 4 and parts[0] == "templates" and parts[3] == "default":
+            return 200, set_default_version(parts[1], parts[2], body, actor)
+        if path == "quotas/refresh":
+            return 200, refresh_quota(actor)
+        if n == 2 and parts[0] == "quotas":
+            return 200, request_quota(parts[1], body, actor)
+        if path == "notify/test":
+            return 200, test_notify(body, actor)
+        if path == "import":
+            return 200, import_config(body, actor)
+        if path == "dispatch":
+            return 200, dispatch_now(actor)
+    if method == "PATCH":
+        if n == 2 and parts[0] == "requests":
+            return 200, update_request(parts[1], body, actor)
+        if n == 2 and parts[0] == "nodes":
+            return 200, update_node(parts[1], body, actor)
+        if n == 2 and parts[0] == "catalog":
+            return 200, update_type(parts[1], body, actor)
+        if n == 2 and parts[0] == "regions":
+            return 200, update_region(parts[1], body, actor)
+        if path == "settings":
+            return 200, patch_settings(body, actor)
+    if method == "DELETE" and n == 2 and parts[0] == "catalog":
+        return 200, delete_type(parts[1], actor)
+    raise Bad("没有这个接口", 404)
+
+
+def handle(method, parts, query, body, actor):
+    """返回 (状态码, 对象)。细节只进日志。"""
+    try:
+        return route(method, parts, query, body, actor)
+    except Bad as err:
+        return err.status, {"error": str(err)}
+    except templates.Invalid as err:
+        return 400, {"error": str(err)}
+    except ClientError as err:
+        code = err.response["Error"]["Code"]
+        log.warning("aws error on %s %s: %s", method, "/".join(parts), code)
+        if code in ("AccessDenied", "AccessDeniedException", "UnauthorizedOperation"):
+            return 403, {"error": f"当前角色没有权限（{code}）。" + err.response["Error"].get("Message", "")[:300]}
+        return 502, {"error": f"AWS 返回 {code}：" + err.response["Error"].get("Message", "")[:300]}
+    except BotoCoreError as err:
+        log.warning("aws connection error: %s", err)
+        return 502, {"error": f"连接 AWS 失败：{str(err)[:200]}"}
+    except Exception:  # noqa: BLE001  统一兜底
+        log.exception("request failed: %s %s", method, "/".join(parts))
+        return 500, {"error": "内部错误，详见控制台服务日志"}
+
+
+def dumps(value):
+    return json.dumps(value, ensure_ascii=False, default=jsonable)
+

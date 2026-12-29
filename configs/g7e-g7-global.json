@@ -1,0 +1,58 @@
+{
+  "format": "gpu-hunter-config",
+  "version": 1,
+  "_readme": {
+    "about": "Global capacity acquisition profile for g7e.48xlarge and g7.48xlarge. After deploying, open the console, go to Settings > Import and export configuration, choose this file, review the diff and apply.",
+    "regions": "All 33 supported Regions are enabled. Requests are only sent to Regions that offer these instance types. Regions that are not deployed in your account are skipped; import again after deploying them.",
+    "weights": "0 to 1, display only; they do not affect scheduling. Computed on 2026-12-29 from Spot placement scores and Availability Zone counts. Remove the weights to keep the values computed at deploy time.",
+    "not_included": "Bastion address, SNS topic, key pair and launch template version are set by the deployment scripts and left unchanged.",
+    "quota": "Each 48xlarge uses 192 vCPUs of the Running On-Demand G and VT instances quota, which is per Region."
+  },
+  "settings": {
+    "interval_seconds": 30,
+    "max_count_per_type": 8,
+    "max_launch_calls_per_tick": 16,
+    "default_expire_hours": 0,
+    "idle": {"enabled": true, "threshold": 5, "minutes": 60},
+    "notify": {"events": ["acquired", "satisfied", "problem", "node", "longrun", "digest", "idle", "reservation"], "digest_hour": null, "longrun_hours": 0}
+  },
+  "instance_types": {
+    "g7e.48xlarge": {"enabled": true},
+    "g7.48xlarge": {"enabled": true}
+  },
+  "regions": {
+    "us-east-1": {"enabled": true, "weights": {"g7e.48xlarge": 0.68, "g7.48xlarge": 0.75}},
+    "us-east-2": {"enabled": true, "weights": {"g7e.48xlarge": 0.68, "g7.48xlarge": 0.68}},
+    "us-west-1": {"enabled": true},
+    "us-west-2": {"enabled": true, "weights": {"g7e.48xlarge": 0.75, "g7.48xlarge": 0.75}},
+    "ca-central-1": {"enabled": true, "weights": {"g7e.48xlarge": 0.48, "g7.48xlarge": 0.6}},
+    "ca-west-1": {"enabled": true},
+    "mx-central-1": {"enabled": true},
+    "sa-east-1": {"enabled": true, "weights": {"g7.48xlarge": 0.68}},
+    "sa-west-1": {"enabled": true},
+    "ap-northeast-1": {"enabled": true, "weights": {"g7e.48xlarge": 0.55, "g7.48xlarge": 0.55}},
+    "ap-northeast-2": {"enabled": true, "weights": {"g7e.48xlarge": 0.2, "g7.48xlarge": 0.75}},
+    "ap-northeast-3": {"enabled": true},
+    "ap-east-1": {"enabled": true},
+    "ap-east-2": {"enabled": true},
+    "ap-south-1": {"enabled": true, "weights": {"g7e.48xlarge": 0.2, "g7.48xlarge": 0.2}},
+    "ap-south-2": {"enabled": true},
+    "ap-southeast-1": {"enabled": true},
+    "ap-southeast-2": {"enabled": true, "weights": {"g7e.48xlarge": 0.53, "g7.48xlarge": 0.68}},
+    "ap-southeast-3": {"enabled": true, "weights": {"g7e.48xlarge": 0.12}},
+    "ap-southeast-4": {"enabled": true},
+    "ap-southeast-5": {"enabled": true},
+    "ap-southeast-6": {"enabled": true},
+    "ap-southeast-7": {"enabled": true},
+    "eu-west-1": {"enabled": true},
+    "eu-west-2": {"enabled": true, "weights": {"g7e.48xlarge": 0.3, "g7.48xlarge": 0.25}},
+    "eu-west-3": {"enabled": true},
+    "eu-central-1": {"enabled": true, "weights": {"g7e.48xlarge": 0.3, "g7.48xlarge": 0.27}},
+    "eu-central-2": {"enabled": true},
+    "eu-north-1": {"enabled": true, "weights": {"g7e.48xlarge": 0.6, "g7.48xlarge": 0.6}},
+    "eu-south-1": {"enabled": true},
+    "eu-south-2": {"enabled": true, "weights": {"g7e.48xlarge": 0.6, "g7.48xlarge": 0.2}},
+    "il-central-1": {"enabled": true},
+    "af-south-1": {"enabled": true}
+  }
+}
