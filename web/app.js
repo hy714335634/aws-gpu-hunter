@@ -115,10 +115,20 @@
         });
       });
   }
+  var toastBox = $("toasts");
+  /* 弹层在浏览器的最上层，会挡住页面上的提示，所以提示框跟着挪进当前弹层 */
+  function placeToasts() {
+    var host = $("ask").open ? $("ask") : $("drawer").open ? $("drawer") : document.body;
+    if (toastBox.parentNode !== host) host.append(toastBox);
+  }
+  /* 点一下关掉；鼠标停在上面时不消失，长的报错看得完 */
   function toast(text, bad) {
-    var d = h("div", { class: bad ? "bad" : "" }, text);
-    $("toasts").append(d);
-    setTimeout(function () { d.remove(); }, bad ? 8000 : 3500);
+    var timer, d = h("div", { class: bad ? "bad" : "", title: "点击关闭", onclick: function () { d.remove(); },
+      onmouseenter: function () { clearTimeout(timer); }, onmouseleave: later }, text);
+    function later() { clearTimeout(timer); timer = setTimeout(function () { d.remove(); }, bad ? 10000 : 3500); }
+    placeToasts();
+    toastBox.append(d);
+    later();
   }
   function fail(e) { if (!e.silent) toast(e.message, true); }
   /* 按钮在请求完成前保持忙碌状态，避免重复提交 */
@@ -131,28 +141,76 @@
   function refreshNow() { S.lastLoad = 0; S.lastSummary = 0; tick(); }
 
   /* ---------- 对话框、抽屉、菜单、复制 ---------- */
+  /* 面板里各控件的当前值，用来判断用户有没有改过 */
+  function formState(box) {
+    return JSON.stringify([].map.call(box.querySelectorAll("input,select,textarea,[aria-pressed]"), function (el) {
+      if (el.type === "checkbox" || el.type === "radio") return el.checked;
+      return el.hasAttribute("aria-pressed") ? el.getAttribute("aria-pressed") : el.value;
+    }));
+  }
+  function changed(box) { return formState(box) !== box.initialState; }
+  /* 点遮罩关闭。按下和松开都在面板外才算，拖选文字时在外面松手不会关掉 */
+  function onBackdrop(box, dismiss) {
+    var pressed = false;
+    function outside(e) {
+      var r = box.getBoundingClientRect();
+      return e.target === box && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom);
+    }
+    // 在遮罩上按下鼠标时，让焦点留在原来的输入框里
+    box.addEventListener("mousedown", function (e) { pressed = outside(e); if (pressed) e.preventDefault(); });
+    box.addEventListener("click", function (e) { if (pressed && outside(e)) dismiss(); pressed = false; });
+  }
   function ask(opts) {
     return new Promise(function (resolve) {
-      var box = $("ask"), ok, input;
+      var box = $("ask"), ok, back, input;
       function close(v) { box.close(); resolve(v); }
       if (opts.requireText) input = h("input", { type: "text", "aria-label": "确认文字", autocomplete: "off", oninput: function () { ok.disabled = input.value.trim() !== opts.requireText; } });
       ok = btn(opts.confirm || "确定", function () { close(true); }, "primary " + (opts.danger ? "danger solid" : ""));
+      back = btn(opts.back || "返回", function () { close(false); });
       if (input) ok.disabled = true;
       fill(box, h("div", { class: "d-head" }, h("h2", { id: "ask-title" }, opts.title)),
         h("div", { class: "d-body" }, opts.body, input ? h("label", { class: "field" }, h("span", {}, "输入 " + opts.requireText + " 确认"), input) : null),
-        h("div", { class: "d-foot" }, btn("返回", function () { close(false); }), ok));
+        h("div", { class: "d-foot" }, back, ok));
+      box.initialState = formState(box);
       box.oncancel = function () { resolve(false); };
+      /* 点遮罩等于“返回”；填过文字的对话框（keepTyped）不因误点丢内容 */
+      box.dismiss = function () { if (!(opts.keepTyped && changed(box))) close(false); };
+      box.onkeydown = function (e) {
+        if (e.key === "Enter" && !e.isComposing && !opts.danger && e.target.matches("input:not([type=checkbox])")) { e.preventDefault(); ok.click(); }
+      };
       box.showModal();
-      (input || ok).focus();
+      placeToasts();
+      /* 危险操作默认停在“返回”上，连按回车不会误删 */
+      (input || (opts.danger ? back : box.querySelector(".d-body input:not([type=checkbox])") || ok)).focus();
     });
   }
+  var drawerSeq = 0;
   function drawer(title, body, foot) {
     var d = $("drawer");
     delete d.dataset.node;
     fill(d, h("div", { class: "d-head" }, h("h2", { id: "drawer-title" }, title), iconBtn("x", "关闭", function () { d.close(); })),
       h("div", { class: "d-body" }, body), foot ? h("div", { class: "d-foot" }, foot) : null);
     if (!d.open) d.showModal();
+    placeToasts();
+    d.initialState = formState(d);
+    drawerSeq++;
     return d;
+  }
+  /* 点遮罩或按 Esc：没改过直接关，改过先问一句。右上角的 × 总是直接关 */
+  function dismissDrawer() {
+    var d = $("drawer");
+    if (!changed(d)) return d.close();
+    ask({ title: "放弃已填写的内容？", confirm: "放弃", back: "继续编辑", danger: true, body: h("p", {}, "关闭面板后，这次填写和修改的内容不会保留。") })
+      .then(function (yes) { if (yes) d.close(); });
+  }
+  /* 先打开面板显示加载中，数据到了再填；期间关掉或换了内容就丢弃结果 */
+  function loadDrawer(title, request, render) {
+    var d = drawer(title, skeleton()), seq = drawerSeq;
+    function current() { return d.open && seq === drawerSeq; }
+    request.then(function (data) { if (current()) render(data); }).catch(function (e) {
+      if (!current()) return;
+      if (e.silent) d.close(); else drawer(title, h("div", { class: "alert error" }, icon("alert"), h("span", {}, e.message)));
+    });
   }
   var openMenu = null;
   function closeMenu() { if (openMenu) { openMenu.remove(); openMenu = null; } }
@@ -254,7 +312,7 @@
   function assign(list) {
     var who = h("input", { value: list.length === 1 ? list[0].assignee || "" : "", placeholder: "同事姓名或团队" });
     var note = h("input", { value: list.length === 1 ? list[0].note || "" : "", placeholder: "用途、归还时间等" });
-    ask({ title: "分配 " + list.length + " 台实例", confirm: "保存",
+    ask({ title: "分配 " + list.length + " 台实例", confirm: "保存", keepTyped: true,
       body: h("div", { class: "stack" }, h("label", { class: "field" }, h("span", {}, "使用人"), who), h("label", { class: "field" }, h("span", {}, "备注"), note)) })
       .then(function (yes) {
         if (!yes) return;
@@ -310,7 +368,9 @@
       note ? h("span", { class: "sub clip", title: note }, note) : null];
   }
   function nodeDrawer(n) {
-    var d = $("drawer"), keep = d.open && d.dataset.node === n.instance_id ? d.querySelector(".d-body").scrollTop : 0;
+    var d = $("drawer"), same = d.open && d.dataset.node === n.instance_id, keep = same ? d.querySelector(".d-body").scrollTop : 0;
+    var shown = JSON.stringify([n.state, n.private_ip, n.price_hour, n.assignee, n.owner, n.probe, n.reservation]);
+    if (same && d.shown === shown) return;  // 内容没变就不重画，免得焦点和选中的文字丢掉
     var p = n.probe || { state: "waiting" }, r = n.reservation, running = n.state === "running";
     var gpu = h("section", { class: "panel" }, h("header", {}, h("h2", {}, "GPU 利用率"), running ? chip((PROBE[p.state] || [""])[0], probeLabel(p)) : status(NODE, n.state)), h("div", { class: "body stack" }, gpuBody(n, p)));
     var resv = h("section", { class: "panel" }, h("header", {}, h("h2", {}, "按需容量预留（ODCR）"), r ? chip(RESV[r.state][0], r.cancel_requested ? "取消中" : RESV[r.state][1]) : null,
@@ -318,6 +378,7 @@
       running && !holding(r) ? btn(r && r.state === "failed" ? "重试" : "创建容量预留", function () { reserve([n]); }, "small primary", "lock") : null), h("div", { class: "body stack" }, reservationBody(n, r)));
     drawer(n.instance_type + " · " + n.az, [h("p", { class: "hint" }, h("span", { class: "mono" }, n.instance_id), " · " + n.private_ip + (n.price_hour ? " · " + money(n.price_hour) + "/小时" : "") + (n.assignee ? " · 使用人 " + n.assignee : " · 申请人 " + (n.owner || "—"))), gpu, resv]);
     d.dataset.node = n.instance_id;
+    d.shown = shown;
     d.querySelector(".d-body").scrollTop = keep;
   }
   function gpuBody(n, p) {
@@ -473,7 +534,7 @@
           fill(parts.alerts, alerts(d.problems));
           drawMatrix(d);
           fill(parts.requests, d.requests.length ? h("div", { class: "tw" }, h("table", {}, h("tbody", {}, d.requests.map(function (r) {
-            return h("tr", { class: "click", onclick: function () { go("requests/" + r.request_id); } }, h("td", {}, pri(r.priority)),
+            return h("tr", { class: "click", onclick: function (e) { rowGo(e, "requests/" + r.request_id); } }, h("td", {}, pri(r.priority)),
               h("td", {}, h("a", { href: "#/requests/" + r.request_id, class: "mono" }, r.request_id), h("span", { class: "sub" }, r.owner + (r.title ? " · " + r.title : ""))),
               h("td", { class: "grow" }, Object.keys(r.need).map(function (t) { return progress(r, t); })), h("td", { class: "num" }, ago(r.created_at)));
           })))) : h("div", { class: "empty" }, "现在没有进行中的任务。", btn("新建任务", newRequest, "primary", "plus")));
@@ -532,10 +593,10 @@
     return h("div", { style: { padding: "10px 14px" } }, svg);
   }
   function regionDrawer(name) {
-    Promise.all([api("GET", "catalog"), api("GET", "overview")]).then(function (res) {
+    loadDrawer(name, Promise.all([api("GET", "catalog"), api("GET", "overview")]), function (res) {
       var cat = res[0], row = res[1].matrix.filter(function (r) { return r.region === name; })[0];
       var config = cat.regions.filter(function (r) { return r.region === name; })[0];
-      if (!row || !config) return;
+      if (!row || !config) return $("drawer").close();
       var enabled = h("input", { type: "checkbox", checked: config.enabled }), inputs = {};
       var types = res[1].types;
       var body = [h("dl", { class: "kv" }, h("dt", {}, "区域循环"), h("dd", {}, row.live.running ? status(LIVE, row.live.state, true) : "空闲（有任务时自动启动）"),
@@ -556,7 +617,7 @@
         act(e.currentTarget, api("PATCH", "regions/" + name, { enabled: enabled.checked, weights: weights }), function () { toast(name + " 已保存"); $("drawer").close(); refreshNow(); });
       }, "primary");
       drawer(name, body, [save]);
-    }).catch(fail);
+    });
   }
 
   /* ================================================================ 任务列表 */
@@ -593,7 +654,7 @@
       }
       function row(r) {
         var ahead = Object.keys(r.ahead || {}).map(function (t) { return r.ahead[t] ? short(t) + " 前 " + r.ahead[t] + " 个" : ""; }).filter(Boolean);
-        return h("tr", { class: "click", onclick: function () { go("requests/" + r.request_id); } },
+        return h("tr", { class: "click", onclick: function (e) { rowGo(e, "requests/" + r.request_id); } },
           h("td", {}, pri(r.priority)),
           h("td", {}, h("a", { href: "#/requests/" + r.request_id, class: "mono" }, r.request_id), r.title ? h("span", { class: "sub" }, r.title) : null),
           h("td", {}, r.owner), h("td", {}, Object.keys(r.need).map(function (t) { return progress(r, t); })),
@@ -678,7 +739,7 @@
       }))));
   }
   function editRequest(r) {
-    api("GET", "catalog").then(function (cat) {
+    loadDrawer("修改任务", api("GET", "catalog"), function (cat) {
       var enabled = cat.types.filter(function (t) { return t.enabled; }).map(function (t) { return t.type; });
       var types = Object.keys(r.need).concat(enabled.filter(function (t) { return !(t in r.need); })), inputs = {};
       var prio = select([["1", "高"], ["2", "中"], ["3", "低"]], String(r.priority || 2), function () {}, "优先级");
@@ -697,13 +758,13 @@
         act(e.currentTarget, api("PATCH", "requests/" + r.request_id, body), function (d) { toast(d.reopened ? "已追加，继续申请" : "已保存"); $("drawer").close(); refreshNow(); });
       }, "primary");
       drawer("修改任务", [h("div", { class: "form-grid" }, types.map(function (t) {
-        inputs[t] = h("input", { type: "number", min: 0, max: 64, value: r.need[t] || 0 });
+        inputs[t] = h("input", { type: "number", min: 0, max: 64, value: r.need[t] || "", placeholder: "0" });
         var held = r.need[t] ? r.need[t] - (r.remaining[t] || 0) : 0;
         return h("label", { class: "field" }, h("span", {}, t + " 台数"), inputs[t], held ? h("small", {}, "已开通和启动中 " + held + " 台，不能低于此数") : null);
       })), h("div", { class: "form-grid" }, h("label", { class: "field" }, h("span", {}, "优先级"), prio), h("label", { class: "field" }, h("span", {}, "单价上限（美元/小时）"), price),
         h("label", { class: "field" }, h("span", {}, "轮询间隔（秒）"), interval), h("label", { class: "field" }, h("span", {}, "从现在起有效（小时，0 为不过期）"), expire),
         h("label", { class: "field wide" }, h("span", {}, "标题"), title)), scope.el], [save]);
-    }).catch(fail);
+    });
   }
   function regionPicker(cat, current, onChange) {
     var all = !current || current[0] === "*", boxes = [];
@@ -720,7 +781,7 @@
 
   /* ================================================================ 新建任务 */
   function newRequest() {
-    api("GET", "catalog").then(function (cat) {
+    loadDrawer("新建任务", api("GET", "catalog"), function (cat) {
       var types = cat.types.filter(function (t) { return t.enabled; });
       if (!types.length) return drawer("新建任务", h("div", { class: "empty" }, "机型目录是空的。先添加机型。", h("a", { href: "#/catalog", onclick: function () { $("drawer").close(); } }, "去添加")));
       var last = store.get("form", {});
@@ -753,7 +814,7 @@
       var submit = btn("提交任务", function (e) {
         var want = items();
         if (!owner.value.trim()) { owner.focus(); return toast("请填写申请人", true); }
-        if (!Object.keys(want).length) return toast("至少填一个机型的台数", true);
+        if (!Object.keys(want).length) { counts[types[0].type].focus(); return toast("至少填一个机型的台数", true); }
         var tagObj = {}, bad = tags.value.split("\n").filter(function (l) { return l.trim(); }).some(function (l) {
           var i = l.indexOf("="); if (i < 1) return true; tagObj[l.slice(0, i).trim()] = l.slice(i + 1).trim(); return false; });
         if (bad) return toast("标签每行一个，格式是 键=值", true);
@@ -765,14 +826,15 @@
       }, "primary");
       drawer("新建任务", [h("div", { class: "form-grid" }, h("label", { class: "field" }, h("span", {}, "申请人"), owner), h("label", { class: "field" }, h("span", {}, "标题（可不填）"), title)),
         h("div", { class: "field" }, h("span", {}, "机型和台数"), h("div", { class: "tw" }, h("table", {}, h("tbody", {}, types.map(function (t) {
-          counts[t.type] = h("input", { type: "number", class: "weight", min: 0, max: 64, value: 0, "aria-label": t.type + " 台数", oninput: queue });
-          return h("tr", {}, h("td", {}, h("b", {}, t.type), h("span", { class: "sub" }, (t.gpu_count ? t.gpu_count + "×" + t.gpu_name + " · " : "") + t.vcpus + " vCPU · " + t.region_count + " 个区域" + (t.price_min ? " · " + money(t.price_min) + " 起" : ""))), h("td", { class: "num" }, counts[t.type]));
+          counts[t.type] = h("input", { type: "number", class: "weight", min: 0, max: 64, placeholder: "0", "aria-label": t.type + " 台数", oninput: queue });
+          return h("tr", {}, h("td", { class: "wrap" }, h("b", {}, t.type), h("span", { class: "sub" }, (t.gpu_count ? t.gpu_count + "×" + t.gpu_name + " · " : "") + t.vcpus + " vCPU · " + t.region_count + " 个区域" + (t.price_min ? " · " + money(t.price_min) + " 起" : ""))), h("td", { class: "num" }, counts[t.type]));
         }))))), scope.el,
         h("div", { class: "form-grid" }, h("div", { class: "field" }, h("span", {}, "优先级"), segmented([["1", "高"], ["2", "中"], ["3", "低"]], "2", function (v) { prio = v; }, "优先级")),
           h("label", { class: "field" }, h("span", {}, "单价上限（美元/小时）"), price), h("label", { class: "field" }, h("span", {}, "有效期（小时，0 为不过期）"), expire), h("label", { class: "field" }, h("span", {}, "轮询间隔（秒）"), interval),
           h("label", { class: "field wide" }, h("span", {}, "附加标签（每行一个 键=值）"), tags)), check], [h("span", { class: "hint grow" }, "关闭页面后，任务仍在云端执行。"), submit]);
+      if (matchMedia("(pointer:fine)").matches) (owner.value ? counts[types[0].type] : owner).focus();  // 触屏上不自动弹键盘
       preflight();
-    }).catch(fail);
+    });
   }
 
   /* ================================================================ 节点 */
@@ -858,7 +920,7 @@
             figure("当前费用", money(sumPrice(live) + sumPrice(empty.filter(function (n) { return n.state === "terminated"; }))), "/小时"),
             figure("累计费用", money(list.reduce(function (a, n) { return a + n.cost; }, 0), 0)), figure("最长运行", live.length ? dur(Math.max.apply(null, live.map(function (n) { return n.hours; }))) : "—"));
           fill(bulk, h("h2", {}, picked.length ? "已选 " + picked.length + " 台" : "节点"), h("span", { class: "grow" }),
-            btn("复制", function (e) { copyMenu(e.currentTarget, picked.length ? picked : list); }, "", "copy"),
+            btn(picked.length ? "复制所选" : "复制全部", function (e) { copyMenu(e.currentTarget, picked.length ? picked : list); }, "", "copy"),
             btn("分配使用人", function () { if (!picked.length) return toast("请先选择节点", true); assign(picked); }),
             btn("创建容量预留", function () { if (!picked.length) return toast("请先选择节点", true); reserve(picked); }, "", "lock"),
             picked.some(function (n) { return holding(n.reservation); }) ? btn("取消预留", function () { unreserve(picked); }) : null,
@@ -902,7 +964,7 @@
           add.value = ""; refreshNow();
         });
       }
-      add.addEventListener("keydown", function (e) { if (e.key === "Enter") addTypes({ currentTarget: null }); });
+      add.addEventListener("keydown", function (e) { if (e.key === "Enter" && !e.isComposing) addTypes({ currentTarget: null }); });
       var save = h("div", { class: "savebar", hidden: true });
       fill(root, panel("机型", h("div", { class: "toolbar" }, add, btn("添加机型", addTypes, "primary", "plus"), btn("全部刷新", function (e) {
           if (!last || !last.types.length) return;
@@ -929,7 +991,7 @@
       }
       function editAmi(t) {
         var input = h("input", { value: t.ami || "", placeholder: "resolve:ssm:/aws/service/... 或 ami-xxxx" });
-        ask({ title: t.type + " 的镜像", confirm: "保存", body: h("div", { class: "stack" }, h("p", { class: "hint" }, "留空时用区域启动模板里的镜像。AMI ID 只在一个区域有效，跨区域请用 SSM 参数。"), input) })
+        ask({ title: t.type + " 的镜像", confirm: "保存", keepTyped: true, body: h("div", { class: "stack" }, h("p", { class: "hint" }, "留空时用区域启动模板里的镜像。AMI ID 只在一个区域有效，跨区域请用 SSM 参数。"), input) })
           .then(function (yes) { if (yes) act(null, api("PATCH", "catalog/" + t.type, { ami: input.value.trim() }), function () { toast("已保存"); refreshNow(); }); });
       }
       function drawSave() {
@@ -986,7 +1048,7 @@
               for (var v = t.latest_version; v >= Math.max(1, t.latest_version - 20); v--) options.push([String(v), "固定 v" + v]);
               return h("tr", {}, h("td", { class: "mono" }, r.region), h("td", {}, t.name, h("span", { class: "sub mono" }, t.id)), h("td", {}, "v" + t.default_version), h("td", {}, "v" + t.latest_version),
                 h("td", {}, select(options, chosen ? r.selected.version : "", function (value) {
-                  if (!value) return toast("换用其他模板时，在那个模板上选版本", true);
+                  if (!value) { draw(); return toast("换用其他模板时，在那个模板上选版本", true); }  // 没生效，下拉框换回原值
                   act(null, api("PATCH", "regions/" + r.region, { template: { id: t.id, name: t.name, version: value } }), function () { toast(r.region + " 改用 " + t.name + " " + value); refreshNow(); });
                 }, r.region + " 使用的版本")),
                 h("td", {}, btn("版本与编辑", function () { versionsDrawer(r.region, t); }, "small")));
@@ -1021,8 +1083,7 @@
     } };
   }
   function versionsDrawer(region, t) {
-    drawer(region + " · " + t.name, skeleton());
-    api("GET", "templates/" + region + "/" + t.id).then(function (d) {
+    loadDrawer(region + " · " + t.name, api("GET", "templates/" + region + "/" + t.id), function (d) {
       var selected = d.selected.id === t.id ? d.selected.version : "";
       var subnets = h("p", { class: "hint" }, "启动模板不指定子网。启动实例时，在支持该机型的可用区中依次尝试以下私有子网：" +
         (d.subnets.map(function (s) { return (s.az_name || s.az_id) + " " + s.subnet_id; }).join("，") || "未部署") + "。");
@@ -1039,7 +1100,7 @@
             h("dt", {}, "容量预留偏好"), h("dd", {}, x.reservation_preference === "none" ? "none（运行中可以给单台建定向预留）" : x.reservation_preference === "open" ? "open（只能建开放匹配预留）" : "指定了预留"), h("dt", {}, "创建"), h("dd", {}, (v.created_at ? new Date(v.created_at).toLocaleString("zh-CN", { hour12: false }) : "") + " " + (v.created_by || "").split("/").pop())),
             x.user_data ? h("pre", {}, x.user_data) : null));
       })));
-    }).catch(fail);
+    });
   }
   function editVersion(region, t, v, d) {
     var current = { image_id: v.data.image_id, root_gb: v.data.root_gb, volume_type: v.data.volume_type, key_name: v.data.key_name, metadata_hop_limit: v.data.metadata_hop_limit, instance_profile: v.data.instance_profile, user_data: v.data.user_data, gpu_probe: String(v.data.gpu_probe), reservation_preference: v.data.reservation_preference };
@@ -1073,6 +1134,7 @@
         if (!yes) return;
         act(button, api("POST", "templates/bulk", { regions: regions, changes: changes, description: desc.value, set_default: setDefault.checked, use: use.checked }), function (r) {
           fill(out, h("div", { class: "tw" }, h("table", {}, h("tbody", {}, regions.map(function (n) { return h("tr", {}, h("td", { class: "mono" }, n), h("td", { class: "wrap" }, r.failed[n] ? h("span", { class: "chip bad" }, r.failed[n]) : "版本 " + r.versions[n])); })))));
+          $("drawer").initialState = formState($("drawer"));  // 已经提交过，再关闭不用问
           refreshNow();
         });
       });
@@ -1115,11 +1177,11 @@
       .then(function (yes) { if (yes) act(null, api("POST", "quotas/" + region, { code: c.code, value: Number(value.value) }), function (d) { toast("已提交，状态 " + d.status); }); });
   }
   function quotaHistory(region, c) {
-    drawer(region + " · " + c.label + " 系列申请记录", skeleton());
-    api("GET", "quotas/" + region + "/history?code=" + c.code).then(function (d) {
-      drawer(region + " · " + c.label + " 系列申请记录", d.requests.length ? h("div", { class: "tw" }, h("table", {}, h("thead", {}, h("tr", {}, ["时间", "目标 vCPU", "状态", "工单"].map(function (x) { return h("th", {}, x); }))),
+    var title = region + " · " + c.label + " 系列申请记录";
+    loadDrawer(title, api("GET", "quotas/" + region + "/history?code=" + c.code), function (d) {
+      drawer(title, d.requests.length ? h("div", { class: "tw" }, h("table", {}, h("thead", {}, h("tr", {}, ["时间", "目标 vCPU", "状态", "工单"].map(function (x) { return h("th", {}, x); }))),
         h("tbody", {}, d.requests.map(function (r) { return h("tr", {}, h("td", {}, r.at ? clock(r.at) : "—"), h("td", {}, r.value), h("td", {}, r.status), h("td", { class: "mono" }, r.case || "—")); })))) : h("div", { class: "empty" }, "这个区域还没有提过申请。"));
-    }).catch(function (e) { fail(e); $("drawer").close(); });
+    });
   }
 
   /* ================================================================ 设置 */
@@ -1218,7 +1280,8 @@
               h("div", { class: "row end" }, btn("应用 " + d.changes.length + " 处改动", function (e) {
                 var b = e.currentTarget;
                 ask({ title: "应用配置", confirm: "应用", body: h("p", {}, "按上表修改 " + d.changes.length + " 处。新机型会先查询 AWS，可能需要十几秒。") }).then(function (yes) {
-                  if (yes) act(b, api("POST", "import", { config: text.value, apply: true }), function (r) { toast("已应用 " + r.changes.length + " 处改动"); text.value = ""; fill(result); refreshNow(); });
+                  // 导入改了运行参数和通知，表单要重建，否则显示旧值，点“保存”还会把导入的值盖掉
+                  if (yes) act(b, api("POST", "import", { config: text.value, apply: true }), function (r) { toast("已应用 " + r.changes.length + " 处改动"); if (S.frame && S.frame.reframe) S.frame.reframe(); refreshNow(); });
                 });
               }, "primary")));
           });
@@ -1257,6 +1320,11 @@
   var VIEWS = { overview: overview, requests: requestsView, request: requestView, nodes: nodesView, catalog: catalogView, templates: templatesView, quotas: quotasView, settings: settingsView };
   var NAV = [["overview", "总览", "grid"], ["requests", "任务", "list"], ["nodes", "节点", "server"], ["catalog", "机型与区域", "chip"], ["templates", "启动模板", "file"], ["quotas", "配额", "gauge"], ["settings", "设置", "sliders"]];
   function go(path) { if (location.hash === "#/" + path) route(); else location.hash = "#/" + path; }
+  /* 整行可点的表格：点到链接和按钮、按着修饰键、或正在选文字时不跳转 */
+  function rowGo(e, path) {
+    if (e.target.closest("a,button,input,select,label") || e.metaKey || e.ctrlKey || e.shiftKey || String(window.getSelection())) return;
+    go(path);
+  }
   function route() {
     if (!S.session || !S.session.connected) return;
     var parts = location.hash.replace(/^#\/?/, "").split("/"), name = parts[0] || "overview", arg = parts[1] || null;
@@ -1278,9 +1346,9 @@
     window.scrollTo(0, 0);
     tick();
   }
-  function busy() {
+  function busy() { // 正在输入时暂停刷新。下拉框不算：选完焦点还停在上面，算进去刷新就一直停着
     var a = document.activeElement;
-    return openMenu || (a && $("view").contains(a) && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName) && a.type !== "search" && a.type !== "checkbox" && a.type !== "radio");
+    return openMenu || (a && $("view").contains(a) && /^(INPUT|TEXTAREA)$/.test(a.tagName) && a.type !== "search" && a.type !== "checkbox" && a.type !== "radio");
   }
   function tick() {
     clearTimeout(S.timer);
@@ -1307,6 +1375,7 @@
         fill($("burn"), "运行 ", h("b", {}, s.nodes + " 台"), " · ", h("b", {}, money(s.hourly)), "/小时");
         var count = $("nav").querySelector('[data-view="requests"] .count');
         count.textContent = s.active; count.hidden = !s.active;
+        $("stopall").disabled = !s.active; $("stopall").title = s.active ? "" : "没有进行中的任务";
         S.summary = s;
         paintWho();
       }).catch(function () {});
@@ -1332,7 +1401,7 @@
     var input = h("input", { type: "password", autocomplete: "off", "aria-label": "访问令牌" });
     var form = h("form", { class: "stack", onsubmit: function (e) { e.preventDefault(); sessionStorage.setItem("gh-key", input.value.trim()); start(); } },
       h("label", { class: "field" }, h("span", {}, "访问令牌"), input), h("button", { type: "submit", class: "btn primary" }, "进入控制台"));
-    gate([h("h1", {}, "GPU 容量管理控制台"), h("p", { class: "hint" }, "本机运行时，用启动时终端里打印的地址打开（地址里带密钥）。云上运行时，令牌在东京的 SSM 参数 /gpu-hunter/api-token。"), form]);
+    gate([h("h1", {}, "GPU 容量管理控制台"), h("p", { class: "hint" }, "本机运行时，用启动时终端里打印的地址打开（地址里带密钥）。云上运行时，令牌在控制面区域（默认 us-east-1）的 SSM 参数 /gpu-hunter/api-token。"), form]);
     input.focus();
   }
   function showConnect(force) {
@@ -1372,7 +1441,23 @@
     }).catch(function (e) { if (!e.silent) { gate([h("h1", {}, "连接不上控制台服务"), h("p", {}, e.message), btn("重试", start, "primary")]); } });
   }
 
-  window.addEventListener("hashchange", function () { if ($("drawer").open) $("drawer").close(); route(); });
+  window.addEventListener("hashchange", function () {
+    if ($("ask").open) { $("ask").oncancel(); $("ask").close(); }
+    if ($("drawer").open) $("drawer").close();
+    route();
+  });
+  onBackdrop($("drawer"), dismissDrawer);
+  onBackdrop($("ask"), function () { $("ask").dismiss(); });
+  /* Esc 由页面处理，一次只关最上面一层。交给浏览器的话，连按时 Chrome 会把两层一起关掉，也不让拦，填好的内容就丢了 */
+  document.addEventListener("keydown", function (e) {
+    if (e.key !== "Escape" || e.isComposing) return;
+    var box = $("ask");
+    if (box.open) { e.preventDefault(); box.oncancel(); box.close(); }
+    else if ($("drawer").open && changed($("drawer"))) { e.preventDefault(); dismissDrawer(); }
+  });
+  ["drawer", "ask"].forEach(function (id) { $(id).addEventListener("close", placeToasts); });
+  /* 滚轮划过聚焦的数字框会悄悄改掉台数或权重，让它失焦，只滚动页面 */
+  document.addEventListener("wheel", function (e) { if (e.target === document.activeElement && e.target.type === "number") e.target.blur(); }, { passive: true });
   document.addEventListener("visibilitychange", function () { if (!document.hidden) refreshNow(); });
   $("newreq").addEventListener("click", newRequest);
   $("stopall").addEventListener("click", function (e) {
