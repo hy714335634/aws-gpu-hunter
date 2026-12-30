@@ -107,7 +107,7 @@ EOF
     else plan "创建启动模板 ${name}（根盘 ${ROOT_VOLUME_GB}GB ${ROOT_VOLUME_TYPE}${EBS_KMS_KEY_ALIAS:+，密钥 $EBS_KMS_KEY_ALIAS}${PROFILE_NAME:+，实例角色 $PROFILE_NAME}${USER_DATA_FILE:+，启动脚本 $USER_DATA_FILE}）"; fi
   fi
 
-  put_lambda "$r" gpu-hunter-worker "$BUILD_DIR/worker.zip" "arn:aws:iam::$A:role/gpu-hunter-worker-role" "$WORKER_ENV" 90 256
+  put_lambda "$r" gpu-hunter-worker "$BUILD_DIR/worker.zip" "arn:aws:iam::$A:role/gpu-hunter-worker-role" "$WORKER_ENV" 900 256
   log_retention "$r" gpu-hunter-worker
 
   def=$(sed "s|__WORKER_ARN__|arn:aws:lambda:$r:$A:function:gpu-hunter-worker|" "$DEPLOY_DIR/statemachine.json")

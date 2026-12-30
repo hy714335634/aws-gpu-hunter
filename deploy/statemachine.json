@@ -1,5 +1,5 @@
 {
-  "Comment": "每个区域一个轮询：按间隔调用实例申请函数，直到返回 done。同一区域只有持有租约的轮询执行任务。",
+  "Comment": "每个区域一个循环：反复调用实例申请函数（单次最长约 10 分钟），按返回的秒数等待，直到返回 done。同一区域只有持有租约的循环执行任务。",
   "StartAt": "Tick",
   "States": {
     "Tick": {
@@ -18,7 +18,7 @@
         "done.$": "$.Payload.done",
         "waitSeconds.$": "$.Payload.waitSeconds"
       },
-      "TimeoutSeconds": 120,
+      "TimeoutSeconds": 930,
       "Retry": [
         {
           "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],

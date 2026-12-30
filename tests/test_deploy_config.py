@@ -160,7 +160,7 @@ class DefaultsTest(unittest.TestCase):
 
     def test_redeploy_keeps_what_was_changed_in_the_console(self):
         fresh = self.merge({})
-        self.assertEqual((fresh["interval_seconds"], fresh["idle"]), (30, {"enabled": True, "threshold": 5, "minutes": 60}))
+        self.assertEqual((fresh["interval_seconds"], fresh["idle"]), (1, {"enabled": True, "threshold": 5, "minutes": 60}))
         self.assertNotIn("bastion", fresh)
         edited = dict(fresh, interval_seconds=45, idle=dict(fresh["idle"], minutes=120))
         again = self.merge(edited)
@@ -168,7 +168,15 @@ class DefaultsTest(unittest.TestCase):
         changed = self.merge(edited, "POLL_INTERVAL_SECONDS=10\n")
         self.assertEqual((changed["interval_seconds"], changed["idle"]["minutes"]), (10, 120))
         # 之后改回默认值也要生效
-        self.assertEqual(self.merge(changed)["interval_seconds"], 30)
+        self.assertEqual(self.merge(changed)["interval_seconds"], 1)
+
+    def test_upgrade_moves_to_the_new_default_interval_unless_it_was_edited(self):
+        untouched = {"interval_seconds": 30, "applied_config": {"interval_seconds": 30}}
+        self.assertEqual(self.merge(untouched)["interval_seconds"], 1)
+        self.assertEqual(self.merge({"interval_seconds": 30})["interval_seconds"], 1)  # 更早的版本没记 applied_config
+        edited = {"interval_seconds": 45, "applied_config": {"interval_seconds": 30}}
+        self.assertEqual(self.merge(edited)["interval_seconds"], 45)
+        self.assertEqual(self.merge(untouched, "POLL_INTERVAL_SECONDS=30\n")["interval_seconds"], 30)
 
     def test_upgrade_keeps_console_values_unless_the_config_says_otherwise(self):
         old = {"interval_seconds": 45, "max_count_per_type": 8, "bastion": {"host": "jump.example.com", "user": "ec2-user"}}
@@ -254,9 +262,12 @@ class RolePolicyTest(unittest.TestCase):
         console, controller = self.actions("gpu-hunter-console-control"), self.actions("gpu-hunter-control")
         for action in ("ec2:CreateCapacityReservation", "ec2:CancelCapacityReservation", "states:StartExecution"):
             self.assertNotIn(action, console)
-        for action in ("ec2:TerminateInstances", "ec2:CreateLaunchTemplateVersion", "iam:CreateServiceLinkedRole",
+        for action in ("ec2:CreateLaunchTemplateVersion", "iam:CreateServiceLinkedRole",
                        "servicequotas:RequestServiceQuotaIncrease", "ssm:GetParameter"):
             self.assertNotIn(action, controller)
+        # 控制器只为释放超时未确认的超额实例终止实例，限本平台打了标签的
+        release = self.statements("gpu-hunter-control", "ec2:TerminateInstances")[0]
+        self.assertEqual(release["Condition"]["StringEquals"], {"aws:ResourceTag/app": "gpu-hunter"})
         operator = self.roles["gpu-hunter-operator-role"]
         self.assertNotIn("api-token", json.dumps(operator))
         self.assertNotIn("dynamodb:DeleteItem", self.actions("gpu-hunter-controller-role"))

@@ -1,7 +1,7 @@
 <h1 align="center">aws-gpu-hunter</h1>
 
 <p align="center">
-  Acquire scarce Amazon EC2 GPU capacity across AWS Regions, stop at exactly the number you asked for,<br>
+  Acquire scarce Amazon EC2 GPU capacity across AWS Regions, stop at the number you asked for,<br>
   and secure each instance with a Capacity Reservation.
 </p>
 
@@ -29,15 +29,15 @@
 On-Demand capacity for new GPU instances such as G7e and G7 is often unavailable in the Region you try
 (`InsufficientInstanceCapacity`). Retrying by hand, one Region at a time, is slow and easy to get wrong.
 
-aws-gpu-hunter keeps requesting instances in every Region you choose, stops as soon as it has exactly the number you
-asked for, notifies you, and lets you lock each instance with an On-Demand Capacity Reservation.
+aws-gpu-hunter keeps requesting instances in every Region you choose, stops as soon as it has the number you asked for,
+notifies you, and lets you lock each instance with an On-Demand Capacity Reservation.
 
 ## Features
 
 | Feature | What it does |
 |---|---|
 | **Cross-Region acquisition** | Up to 33 commercial Regions in parallel, one loop per Region, with priorities, an hourly price ceiling and expiry |
-| **Exact fulfilment** | A DynamoDB transaction claims each instance before it is launched, so parallel Regions never launch more than requested |
+| **Surplus control** | Regions request in parallel and stop once the need is met. Extra instances from simultaneous successes are terminated after a confirmation window (5 minutes) unless you keep them |
 | **Capacity Reservations** | A targeted On-Demand Capacity Reservation per instance, with progress, retries, cancel on release and alerts for unused reservations |
 | **GPU idle detection** | A probe writes per-GPU utilization to the serial console. No instance role, agent or network egress needed |
 | **Instance management** | Copy the SSH command, assign an owner, release, copy the list as CSV or JSON |
@@ -71,8 +71,9 @@ asked for, notifies you, and lets you lock each instance with an On-Demand Capac
 1. The console writes a request to a single DynamoDB table in the control-plane Region. It can be closed at any time.
 2. A controller Lambda, triggered by the table stream and once a minute, starts one Step Functions loop in every Region
    that can serve open requests.
-3. On each tick, the launcher Lambda claims part of a request in a DynamoDB transaction, calls `RunInstances` across the
-   Region's Availability Zones, and records the result. Nothing is over-launched even when many Regions succeed at once.
+3. The launcher Lambda runs for up to 10 minutes per invocation. It keeps calling `RunInstances` across the Region's
+   Availability Zones (at most 1 call per second per Region by default), records results, and exits early when nothing is
+   left to do. Step Functions starts it again while there is demand.
 4. The controller notifies you, progresses Capacity Reservations and reads the GPU probe output.
 
 Design points:
@@ -80,6 +81,9 @@ Design points:
 - **One loop per Region, not per request.** EC2 throttles `RunInstances` per account and Region
   ([API throttling](https://docs.aws.amazon.com/ec2/latest/devguide/ec2-api-throttling.html)). All requests share one
   queue and probe results, so the call rate depends on instance types and Availability Zones, not on the number of requests.
+- **Parallel Regions, bounded surplus.** Regions do not wait for each other. A launched instance immediately counts toward
+  the request, so other Regions stop. Only calls in flight at the same moment can overshoot; the surplus is chosen by Region
+  weight (lowest released first) and reported by email.
 - **No blind retries.** When a launch call times out, the instance is looked up by its claim tag before anything else is
   launched.
 - **Self-healing.** A lease per Region lets the minute schedule restart a loop that stopped.
@@ -159,7 +163,11 @@ key of its own). Every other key is written out with its default and explained i
 | `EXTRA_TAGS` | empty | Tags on created resources and instances, for cost allocation |
 | `LOG_RETENTION_DAYS` | `30` | CloudWatch Logs retention |
 | `NOTIFY_EMAILS`, `NOTIFY_TOPIC_ARNS` | empty | Email subscribers, and extra SNS topics the platform may publish to |
-| `POLL_INTERVAL_SECONDS`, `MAX_COUNT_PER_TYPE`, `DEFAULT_EXPIRE_HOURS` | `30`, `8`, `0` | Request defaults |
+| `POLL_INTERVAL_SECONDS` | `1` | Minimum seconds between attempts for the same instance type in a Region |
+| `LAUNCH_CALLS_PER_MINUTE` | `60` | Launch requests per minute per Region (EC2 sustains about 2 per second) |
+| `WORKER_RUN_MINUTES` | `10` | Longest single launcher run, 1-14; it stops early when nothing is left to do |
+| `OVERFLOW_CONFIRM_MINUTES` | `5` | Time to confirm surplus instances in the console before they are terminated |
+| `MAX_COUNT_PER_TYPE`, `DEFAULT_EXPIRE_HOURS` | `8`, `0` | Request defaults |
 | `IDLE_DETECTION`, `IDLE_THRESHOLD_PERCENT`, `IDLE_MINUTES` | `yes`, `5`, `60` | GPU idle alerts |
 | `CONSOLE_OPERATOR_ARNS` | empty | IAM roles or users allowed to run the console locally |
 
@@ -178,8 +186,9 @@ instances, not G7e or G7 (as of December 2026). If it offers the instance type y
 
 ## Costs
 
-- **Platform:** about US$1 per month when idle, and about US$5 per day while requesting capacity in all 17 Regions that
-  offer G7e or G7 at the default 30-second interval (estimate).
+- **Platform:** about US$1 per month when idle, and about US$0.45 per Region per day while requesting at the default
+  rate (mostly the launcher function running continuously), about US$8 per day for all 17 Regions that offer G7e or G7
+  (estimate).
 - **GPU instances:** On-Demand price from launch until you release them, for example `g7e.48xlarge` at US$33.14 per hour in
   us-east-1 (December 2026).
 - **Capacity Reservations:** billed at the On-Demand price until cancelled or expired, whether or not an instance uses them.
@@ -194,8 +203,9 @@ instances, not G7e or G7 (as of December 2026). If it offers the instance type y
   security groups and launch templates, from Amazon AMIs or your AMIs tagged `app=gpu-hunter`, without a public IP and
   without IMDSv1. It cannot change the platform's settings, instance catalog or audit log.
 - EC2 rights are split in two. The controller can create and cancel Capacity Reservations (allowed types, one instance
-  each) but cannot terminate instances or edit launch templates. The console can release instances, edit this project's
-  launch templates and request EC2 vCPU quotas but cannot create reservations.
+  each) and terminate this project's instances (used only for unconfirmed surplus) but cannot edit launch templates. The
+  console can release instances, edit this project's launch templates and request EC2 vCPU quotas but cannot create
+  reservations.
 - Notifications can only be published to `gpu-hunter-*` topics and the ARNs in `NOTIFY_TOPIC_ARNS`. The console's instance
   role can read no SSM parameter but its own token, even with the SSM agent policy attached.
 - GPU instances get no public IP, accept traffic only from `BASTION_CIDR` and from each other, require IMDSv2 and use
@@ -224,16 +234,22 @@ instance reaching the internet through the NAT gateway, a Capacity Reservation, 
 an instance family, and removal with nothing left behind. Not yet verified on a real account: `EBS_KMS_KEY_ALIAS`,
 `PERMISSIONS_BOUNDARY`, custom AMIs and the console installed on EC2 with the new roles.
 
+The long-running launcher and surplus handling were verified with t3.micro in two Regions: a one-instance request started
+one instance in each Region at the same moment; the unconfirmed one was terminated after the window and a confirmed one was
+kept; each loop exited within 15 seconds once the need was met; an unfulfillable request was retried about 57 times a
+minute across back-to-back runs.
+
 Not yet verified: acquiring real G7e or G7 capacity, their GPU readings and reservations. This tool cannot create capacity;
 how quickly you get GPUs depends on what AWS has available.
 
 Known limitations:
 
 - The UI, notifications and script output are in Chinese.
-- If several Regions have capacity at the same moment, the first to ask wins (Regions start in alphabetical order); price
-  and weight are not considered. Use the hourly price ceiling to exclude expensive Regions.
+- If several Regions have capacity at the same moment, more instances than requested can start. The surplus is billed until
+  it is terminated (at least 60 seconds each). Region weight decides which instances are surplus; price is not considered.
+  Use the hourly price ceiling to exclude expensive Regions.
 - One AWS account per deployment. me-central-1 and me-south-1 are excluded.
-- Instances are never terminated automatically; release them in the console.
+- Only unconfirmed surplus instances are terminated automatically; release everything else in the console.
 - With `NAT_GATEWAY=yes` there is one NAT gateway per Region. If its Availability Zone fails, instances in every zone of
   that Region lose internet access, and traffic from other zones pays cross-AZ transfer.
 

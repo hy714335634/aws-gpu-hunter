@@ -87,7 +87,7 @@ CloudShell 无法访问 GitHub 时，在本机执行 `./deploy/bundle.sh`，再�
 |---|---|---|
 | `gpu-hunter-worker-role` | 实例申请 Lambda | 在本平台的私有子网、安全组和启动模板上开放行机型的实例，镜像限 Amazon 的或本账号打了 `app=gpu-hunter` 标签的；不能带公网 IP，不能用 IMDSv1；不能改全局设置、机型目录和操作记录 |
 | `gpu-hunter-controller-role` | 控制器 Lambda | 状态表及其变更流、扮演 `gpu-hunter-control`、发布到放行的主题、读群机器人地址 |
-| `gpu-hunter-control` | 控制器的 EC2 操作 | 查询、建立、绑定和取消容量预留、读探针输出、启动区域轮询 |
+| `gpu-hunter-control` | 控制器的 EC2 操作 | 查询、建立、绑定和取消容量预留、读探针输出、启动区域轮询、终止本平台实例（未确认的超额实例） |
 | `gpu-hunter-console-role` | EC2 上的控制台（实例角色） | 状态表、扮演 `gpu-hunter-console-control`、列出主题、读控制台令牌 |
 | `gpu-hunter-operator-role` | `CONSOLE_OPERATOR_ARNS` 中在本机运行控制台的人 | 同上，但不能读令牌 |
 | `gpu-hunter-console-control` | 控制台的 EC2 操作 | 查询、启动模板版本、释放本平台实例、EC2 vCPU 配额申请 |
@@ -134,7 +134,9 @@ aws ssm put-parameter --region <控制面区域> --name /gpu-hunter/webhook-url 
 
 ## 使用说明
 
-- 平台不会自动终止实例，请在控制台“节点”页释放。避免“停止”实例：容量紧张时可能无法再次启动。
+- 各区域并行请求。多个区域同一时刻成功时，任务开出的实例可能超过需求。超出部分（区域权重低的优先）在控制台标出并发邮件，
+  在 `OVERFLOW_CONFIRM_MINUTES`（默认 5 分钟）内点“确认保留”，否则自动终止，数据一并删除。
+- 除未确认的超额实例外，平台不会自动终止实例，请在控制台“节点”页释放。避免“停止”实例：容量紧张时可能无法再次启动。
 - 容量预留在取消或到期前持续计费。创建时配额需能多容纳一台（运行中的实例此时尚未计入预留）。释放实例时默认同时取消预留。
 - `OPEN_RESERVATION_REGIONS`（默认 eu-north-1）中的预留使用开放匹配，同可用区同机型的其他实例可能占用。
 - GPU 闲置检测依赖实例上的 `nvidia-smi`，默认的 Deep Learning AMI 已包含驱动。未安装探针的实例，可在节点详情中复制安装命令。
@@ -143,6 +145,9 @@ aws ssm put-parameter --region <控制面区域> --name /gpu-hunter/webhook-url 
 
 拉取最新代码后再次执行 `./deploy/deploy.sh --apply`（本机控制台需重启）。启动模板只在首次部署时创建，之后在控制台维护版本。
 `IDLE_MINUTES` 等控制台默认值和堡垒机地址在首次部署时写入；之后只有 `config.env` 中的值改变时，重新部署才覆盖控制台里的设置。
+
+从每 30 秒请求一次的版本升级：有需求时实例申请函数持续运行（超时改为 15 分钟）；`POLL_INTERVAL_SECONDS` 默认改为 1，
+控制台里仍是旧默认值 30 的间隔会改为 1；控制器角色增加终止未确认超额实例的权限。
 
 从收紧 IAM 权限之前部署的版本升级时：
 

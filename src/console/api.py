@@ -19,6 +19,7 @@ import catalog as catalogs
 import configio
 import fleet
 import idle
+import overflow
 import reservations
 import store
 import templates
@@ -318,6 +319,7 @@ def queue_positions(requests):
 
 def request_view(request, queue=None):
     item = clean(request)
+    item["extra"] = {t: max(0, int(item["held"].get(t, 0)) - int(n)) for t, n in item["need"].items()}
     item["in_flight"] = {t: max(0, int(n) - int(item["held"].get(t, 0)) - int(item["remaining"].get(t, 0)))
                          for t, n in item["need"].items()}
     item["ahead"] = (queue or {}).get(item["request_id"], {})
@@ -436,6 +438,11 @@ def overview(query):
     if failed:
         problems.append({"level": "error", "text": f"通知发不出去（{failed['code']}）：{failed['topic_arn']}",
                          "href": "#/settings", "link": "换主题"})
+    extra = [n for n in alive if overflow.state(n) == "pending"]
+    if extra:
+        first = max(0, min(int(n["overflow"]["deadline"]) for n in extra) - now)
+        problems.insert(0, {"level": "warn", "text": f"{len(extra)} 台超出需求的实例待确认，最早 {max(1, round(first / 60))} 分钟后自动释放",
+                            "href": "#/nodes/extra", "link": "去确认"})
     if settings and age > 180:
         problems.insert(0, {"level": "error", "text": "控制器超过 3 分钟没有运行，自动调度和通知可能已停止"})
     running = [r for r in requests if r["status"] == "running"]
@@ -443,7 +450,7 @@ def overview(query):
         "now": store.iso(now), "types": types,
         "kpi": {"nodes": len(alive), "vcpus": sum(n["vcpus"] for n in alive),
                 "hourly": round(sum(float(n.get("price_hour") or 0) for n in alive), 2), "spend_24h": round(spend, 2),
-                "active": len(running), "waiting": int(sum(sum(r["remaining"].values()) for r in running)),
+                "active": len(running), "waiting": int(sum(sum(max(0, v) for v in r["remaining"].values()) for r in running)),
                 "loops": sum(1 for r in matrix if r["live"]["running"]), "attempts_24h": totals["attempts"],
                 "launched_24h": totals["launched"], "throttled_24h": totals["throttled"], "watchdog_age": age,
                 "idle": len(idling) if conf["enabled"] else None, "idle_hourly": idle_hourly,
@@ -526,7 +533,7 @@ def create_request(body, actor):
     if hours:
         item["expires_at"] = store.now() + hours * 3600
     if body.get("interval_seconds") not in (None, ""):
-        item["interval_seconds"] = as_int(body["interval_seconds"], 5, 600, "间隔秒数")
+        item["interval_seconds"] = as_int(body["interval_seconds"], 1, 600, "间隔秒数")
     if body.get("key_name"):
         item["key_name"] = str(body["key_name"])[:255]
     store.create_request(item)
@@ -574,7 +581,7 @@ def update_request(rid, body, actor):
         notes.append(f"优先级 {fields['priority']}")
     if "interval_seconds" in body:
         value = body["interval_seconds"]
-        fields["interval_seconds"] = None if value in (None, "") else as_int(value, 5, 600, "间隔秒数")
+        fields["interval_seconds"] = None if value in (None, "") else as_int(value, 1, 600, "间隔秒数")
     if "regions" in body:
         fields["regions"] = region_names(body["regions"], configs)
         notes.append("区域 " + ",".join(fields["regions"]))
@@ -607,6 +614,7 @@ def update_request(rid, body, actor):
             reopened = store.set_status(rid, "running", ("satisfied",)) is not None
         elif meta["status"] == "running":
             store.try_satisfy(rid)
+        overflow.evaluate(rid)  # 追加台数后，原先超额的可能变成需要的
     store.kick("dispatch", request_id=rid)
     store.audit(actor, "修改任务", rid, "; ".join(notes))
     return {"request": request_view(get_meta(rid)), "reopened": reopened}
@@ -706,10 +714,14 @@ def reserve_nodes(body, actor):
     for iid in ids:
         if found[iid]["state"] != "running":
             skipped[iid] = "不在运行中"
+        elif overflow.state(found[iid]) == "releasing":
+            skipped[iid] = "超额实例正在释放"
         elif reservations.request(found[iid], days, actor) is None:
             skipped[iid] = "已经有进行中或生效的预留"
         else:
             queued.append(iid)
+            if overflow.state(found[iid]) == "pending":
+                overflow.confirm(iid, actor)  # 为它建容量预留就是要保留
     if queued:
         store.kick("reserve", ids=queued)
         store.audit(actor, "创建容量预留", ", ".join(queued), f"{days} 天后到期" if days else "不设结束时间")
@@ -763,6 +775,8 @@ def release_nodes(body, actor):
         for iid in batch:
             store.update_node(iid, {"state": "shutting-down", "released_by": actor, "released_at": store.iso(),
                                     "terminated_at": store.iso()})
+            if overflow.state(found[iid]) == "pending":
+                overflow.mark_released(found[iid])
             if found[iid].get("request_id"):
                 store.event("info", f"{actor} 释放了 {iid}（{found[iid]['instance_type']}，{name}）",
                             found[iid]["request_id"], name)
@@ -772,6 +786,16 @@ def release_nodes(body, actor):
     if released and body.get("cancel_reservation"):
         cancelled = unreserve_nodes({"ids": released}, actor)["cancelled"]
     return {"released": released, "failed": failed, "cancelled_reservations": cancelled}
+
+
+def confirm_nodes(body, actor):
+    """确认保留超出需求的实例。"""
+    ids = node_ids(body)
+    platform_nodes(ids)
+    confirmed = [iid for iid in ids if overflow.confirm(iid, actor)]
+    if confirmed:
+        store.audit(actor, "确认保留超额实例", ", ".join(confirmed))
+    return {"confirmed": confirmed, "skipped": [iid for iid in ids if iid not in confirmed]}
 
 
 def refresh_nodes(actor):
@@ -1258,6 +1282,8 @@ def write(method, parts, body, actor):
             return 200, release_nodes(body, actor)
         if path == "nodes/reserve":
             return 200, reserve_nodes(body, actor)
+        if path == "nodes/confirm":
+            return 200, confirm_nodes(body, actor)
         if path == "nodes/unreserve":
             return 200, unreserve_nodes(body, actor)
         if path == "nodes/refresh":

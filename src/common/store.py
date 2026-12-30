@@ -1,7 +1,7 @@
 """DynamoDB 单表访问层。区域实例申请函数、控制器 Lambda 和控制台共用。
 
 pk / sk                                   gsi1pk / gsi1sk（列表用）
-  SETTINGS      GLOBAL
+  SETTINGS      GLOBAL（节点记录里的 overflow 是超额状态，见 overflow.py）
   REGION#<区域>  CONFIG                     REGION / 区域
   TYPE#<机型>    CATALOG                    TYPE / 机型
   LIVE#<区域>    STATUS                     区域循环的租约和实时状态
@@ -230,12 +230,13 @@ def get_request(rid):
 def create_request(item):
     item = dict(item, pk=req_pk(item["request_id"]), sk="META",
                 gsi1pk="ACTIVE" if item["status"] == "running" else "REQ", gsi1sk=item["created_at"])
+    item.setdefault("pending", {t: 0 for t in item.get("need") or {}})
     put(item, unless_exists=True)
     return item
 
 
 def active_requests():
-    """运行中的任务。索引是最终一致的，剩余数量是否足够由 claim 事务保证。"""
+    """运行中的任务。索引是最终一致的，发请求前要一致性读 META 里的缺口。"""
     return query_index("ACTIVE")
 
 
@@ -290,17 +291,26 @@ def set_need(rid, itype, new_need, old_need):
 
 def add_need_type(rid, itype, count):
     """给任务增加一个原来没有的机型。"""
+    ensure_pending(rid)
     try:
         return _retry_conflict(lambda: _table().update_item(
             Key=_key(req_pk(rid), "META"),
-            UpdateExpression="SET #n.#t = :c, #r.#t = :c, #h.#t = :zero, #u = :u",
+            UpdateExpression="SET #n.#t = :c, #r.#t = :c, #h.#t = :zero, #p.#t = :zero, #u = :u",
             ConditionExpression="attribute_not_exists(#n.#t)",
-            ExpressionAttributeNames={"#n": "need", "#r": "remaining", "#h": "held", "#t": itype, "#u": "updated_at"},
+            ExpressionAttributeNames={"#n": "need", "#r": "remaining", "#h": "held", "#p": "pending", "#t": itype,
+                                      "#u": "updated_at"},
             ExpressionAttributeValues={":c": count, ":zero": 0, ":u": iso()}, ReturnValues="ALL_NEW"))["Attributes"]
     except ClientError as err:
         if conditional_failure(err):
             return None
         raise
+
+
+def ensure_pending(rid):
+    """升级前建的任务没有 pending 这个映射，嵌套路径更新前先补上。"""
+    _retry_conflict(lambda: _table().update_item(
+        Key=_key(req_pk(rid), "META"), UpdateExpression="SET #p = if_not_exists(#p, :empty)",
+        ExpressionAttributeNames={"#p": "pending"}, ExpressionAttributeValues={":empty": {}}))
 
 
 def try_satisfy(rid):
@@ -311,84 +321,92 @@ def try_satisfy(rid):
 
 
 # ---------------------------------------------------------------- 请求占用：claim → launched → commit / release
+# 发请求前不扣台数，所以多个区域能同时请求（超额处理见 overflow.py）。占用记录让进程中途退出时能按标签找回实例。
+# 实例开出后计入 pending（启动中），remaining 随之减少：remaining + pending + held == need，超额时 remaining 为负。
+# 没有 counted 属性的是升级前写的占用：那时发请求时就从 remaining 里扣了。
 def region_claims(name):
     return query(f"CLAIM#{name}")
 
 
 def claim(rid, name, itype, count, token):
-    """占用 count 台的待分配数量。任务不在运行、数量不足或事务冲突时返回 None。"""
+    """发启动请求前记一笔。"""
     item = {"pk": f"CLAIM#{name}", "sk": f"{rid}#{itype}#{token}", "request_id": rid, "region": name,
-            "instance_type": itype, "token": token, "n": count, "instance_ids": [], "created_at": now()}
-    ok = transact([
-        {"Update": {
-            "TableName": table_name(), "Key": _key(req_pk(rid), "META"),
-            "UpdateExpression": "SET #r.#t = #r.#t - :n",
-            "ConditionExpression": "#s = :running AND #r.#t >= :n",
-            "ExpressionAttributeNames": {"#r": "remaining", "#t": itype, "#s": "status"},
-            "ExpressionAttributeValues": {":n": count, ":running": "running"}}},
-        {"Put": {"TableName": table_name(), "Item": item, "ConditionExpression": "attribute_not_exists(pk)"}},
-    ])
-    return item if ok else None
+            "instance_type": itype, "token": token, "n": count, "instance_ids": [], "counted": False,
+            "created_at": now()}
+    put(item, unless_exists=True)
+    return item
+
+
+def _count(item, expression, values):
+    """更新任务 META 里某机型的计数。表达式里用到的 #h/#r/#p 对应 held/remaining/pending。"""
+    names = {k: v for k, v in (("#h", "held"), ("#r", "remaining"), ("#p", "pending")) if k in expression}
+    names["#t"] = item["instance_type"]
+    return {"Update": {"TableName": table_name(), "Key": _key(req_pk(item["request_id"]), "META"),
+                       "UpdateExpression": expression, "ExpressionAttributeNames": names,
+                       "ExpressionAttributeValues": values}}
 
 
 def claim_launched(item, instance_ids):
-    """请求成功：记录实例 ID，未开通的数量立即退回。"""
-    spare = int(item["n"]) - len(instance_ids)
-    update_claim = {"Update": {
-        "TableName": table_name(), "Key": _key(item["pk"], item["sk"]),
-        "UpdateExpression": "SET instance_ids = :ids, #n = :m", "ConditionExpression": "attribute_exists(pk)",
-        "ExpressionAttributeNames": {"#n": "n"},
-        "ExpressionAttributeValues": {":ids": instance_ids, ":m": len(instance_ids)}}}
-    steps = [update_claim]
-    if spare > 0:
-        steps.append({"Update": {
-            "TableName": table_name(), "Key": _key(req_pk(item["request_id"]), "META"),
-            "UpdateExpression": "SET #r.#t = #r.#t + :k",
-            "ExpressionAttributeNames": {"#r": "remaining", "#t": item["instance_type"]},
-            "ExpressionAttributeValues": {":k": spare}}})
-    for _ in range(5):
+    """请求成功：记下实例 ID，计入“启动中”，其他区域看到缺口补齐就不再请求。台数没记上时返回 False。"""
+    count = len(instance_ids)
+    ensure_pending(item["request_id"])
+    steps = [
+        {"Update": {"TableName": table_name(), "Key": _key(item["pk"], item["sk"]),
+                    "UpdateExpression": "SET instance_ids = :ids, #n = :n, #c = :yes", "ConditionExpression": "#c = :no",
+                    "ExpressionAttributeNames": {"#n": "n", "#c": "counted"},
+                    "ExpressionAttributeValues": {":ids": instance_ids, ":n": count, ":yes": True, ":no": False}}},
+        _count(item, "SET #p.#t = if_not_exists(#p.#t, :zero) + :k, #r.#t = #r.#t - :k", {":k": count, ":zero": 0}),
+    ]
+    for attempt in range(5):
         if transact(steps):
-            item.update(instance_ids=instance_ids, n=len(instance_ids))
+            item.update(instance_ids=instance_ids, n=count, counted=True)
             return True
-        time.sleep(0.1)
-    # 事务持续冲突时至少记录实例 ID，多占的数量在核对时退回
-    update(item["pk"], item["sk"], {"instance_ids": instance_ids})
-    item["instance_ids"] = instance_ids
+        time.sleep(0.05 * (attempt + 1))
+    # 事务持续冲突时至少记下实例 ID，台数在核对提交时扣
+    update(item["pk"], item["sk"], {"instance_ids": instance_ids, "n": count})
+    item.update(instance_ids=instance_ids, n=count)
     return False
 
 
 def claim_release(item):
-    """退回占用的数量。已被其他流程处理时返回 False。"""
-    return transact([
-        {"Delete": {"TableName": table_name(), "Key": _key(item["pk"], item["sk"]),
-                    "ConditionExpression": "attribute_exists(pk)"}},
-        {"Update": {
-            "TableName": table_name(), "Key": _key(req_pk(item["request_id"]), "META"),
-            "UpdateExpression": "SET #r.#t = #r.#t + :n",
-            "ExpressionAttributeNames": {"#r": "remaining", "#t": item["instance_type"]},
-            "ExpressionAttributeValues": {":n": item["n"]}}},
-    ])
+    """请求没有开出实例：删掉占用，计过“启动中”的台数退回。已被其他流程处理时返回 False。"""
+    steps = [{"Delete": {"TableName": table_name(), "Key": _key(item["pk"], item["sk"]),
+                         "ConditionExpression": "attribute_exists(pk)"}}]
+    if item.get("counted"):
+        steps.append(_count(item, "SET #p.#t = #p.#t - :n, #r.#t = #r.#t + :n", {":n": item["n"]}))
+    elif "counted" not in item:
+        steps.append(_count(item, "SET #r.#t = #r.#t + :n", {":n": item["n"]}))
+    return transact(steps)
 
 
 def claim_commit(item, nodes):
-    """把占用转为已开通并写节点记录，在同一事务中完成。未启动的数量退回。"""
+    """把占用转为已开通并写节点记录，在同一事务中完成。"""
     count, spare = len(nodes), int(item["n"]) - len(nodes)
-    expression = "SET #h.#t = #h.#t + :k"
-    names = {"#h": "held", "#t": item["instance_type"]}
-    values = {":k": count}
-    if spare:
-        expression += ", #r.#t = #r.#t + :spare"
-        names["#r"] = "remaining"
-        values[":spare"] = spare
-    steps = [
-        {"Delete": {"TableName": table_name(), "Key": _key(item["pk"], item["sk"]),
-                    "ConditionExpression": "attribute_exists(pk)"}},
-        {"Update": {"TableName": table_name(), "Key": _key(req_pk(item["request_id"]), "META"),
-                    "UpdateExpression": expression, "ExpressionAttributeNames": names,
-                    "ExpressionAttributeValues": values}},
-    ]
+    if item.get("counted"):
+        step = _count(item, "SET #h.#t = #h.#t + :k, #p.#t = #p.#t - :n, #r.#t = #r.#t + :spare",
+                      {":k": count, ":n": item["n"], ":spare": spare})
+    elif "counted" in item:  # 实例 ID 没记上（进程中途退出），台数还没扣过
+        step = _count(item, "SET #h.#t = #h.#t + :k, #r.#t = #r.#t - :k", {":k": count})
+    else:
+        step = _count(item, "SET #h.#t = #h.#t + :k, #r.#t = #r.#t + :spare", {":k": count, ":spare": spare})
+    steps = [{"Delete": {"TableName": table_name(), "Key": _key(item["pk"], item["sk"]),
+                         "ConditionExpression": "attribute_exists(pk)"}}, step]
     steps += [{"Put": {"TableName": table_name(), "Item": node_item(n)}} for n in nodes]
     return transact(steps)
+
+
+def release_held(rid, itype, count=1):
+    """超额实例释放后从“已开通”里减掉。"""
+    item = {"request_id": rid, "instance_type": itype}
+    step = _count(item, "SET #h.#t = #h.#t - :k, #r.#t = #r.#t + :k", {":k": count})["Update"]
+    try:
+        _retry_conflict(lambda: _table().update_item(
+            Key=step["Key"], UpdateExpression=step["UpdateExpression"], ConditionExpression="#h.#t >= :k",
+            ExpressionAttributeNames=step["ExpressionAttributeNames"],
+            ExpressionAttributeValues=step["ExpressionAttributeValues"]))
+    except ClientError as err:
+        if not conditional_failure(err):
+            raise
 
 
 # ---------------------------------------------------------------- 节点
@@ -407,6 +425,29 @@ def get_node(iid):
 
 def update_node(iid, fields):
     return update(f"NODE#{iid}", "NODE", fields, must_exist=True)
+
+
+def set_overflow(iid, value, expected):
+    """只在节点的超额状态等于 expected 时改（None 表示还没有这个属性）；value 为 None 时删除。返回是否改了。"""
+    names, values = {"#o": "overflow"}, {}
+    if expected is None:
+        condition = "attribute_exists(pk) AND attribute_not_exists(#o)"
+    else:
+        condition, names["#s"], values[":e"] = "#o.#s = :e", "state", expected
+    expression = "REMOVE #o"
+    if value is not None:
+        expression, values[":v"] = "SET #o = :v", value
+    kwargs = {"Key": _key(f"NODE#{iid}", "NODE"), "UpdateExpression": expression, "ConditionExpression": condition,
+              "ExpressionAttributeNames": names}
+    if values:
+        kwargs["ExpressionAttributeValues"] = values
+    try:
+        _retry_conflict(lambda: _table().update_item(**kwargs))
+        return True
+    except ClientError as err:
+        if conditional_failure(err):
+            return False
+        raise
 
 
 # ---------------------------------------------------------------- 按节点的容量预留

@@ -1,14 +1,16 @@
-"""区域实例申请函数。每个区域只跑一个循环，由本区域的 Step Functions 按间隔调用。
+"""区域实例申请函数。每个区域只跑一个循环，由本区域的 Step Functions 反复调用。
 输入 {"lease": 令牌, "count": n}，输出同样的字段（count 加 1）和 done、waitSeconds。
 
-每个 tick：
+一次执行最长运行 worker_run_minutes（默认 10 分钟），期间不断：
   1. 确认租约还是自己的（控制器接管后旧循环退出）
-  2. 结清本区域进行中的请求：实例 running 就提交，否则退回数量
-  3. 按优先级、提交时间处理排队的任务。同一机型的探测结果全队共用：本区域所有可用区都容量不足时，
-     本轮不再为其他任务发请求。调用次数只和机型数有关，与任务数无关
-  4. 写区域实时状态和小时统计，决定下一轮等多久
+  2. 结清本区域进行中的请求：实例 running 就提交，否则退回
+  3. 按优先级、提交时间处理任务。同一机型本区域所有可用区都没有容量时，按轮询间隔（默认 1 秒）再试；
+     配额或配置错误 5 分钟后再试；被限流时指数退避。发请求的速率不超过 launch_calls_per_minute（默认每分钟 60 次）
+没有待办时提前结束。下一次尝试在 20 秒之后时也结束，由状态机等待，不为空等付费。
 
-不变量：每个任务每个机型 remaining + 占用中 + held == need，多少区域并发都不会多开。
+并发：多个区域可以同时请求，只差 1 台也一样。实例开出后计入“启动中”，其他区域看到缺口补齐就停。
+同时返回的请求可能让台数超过需求，超额部分由控制器标记，超时未确认自动释放（见 overflow.py）。
+不变量：每个任务每个机型 remaining + pending + held == need（超额时 remaining 为负）。
 """
 import logging
 import os
@@ -30,17 +32,23 @@ AZ_LOCAL = {"Unsupported", "InsufficientFreeAddressesInSubnet"}
 THROTTLE = {"RequestLimitExceeded", "Throttling", "ThrottlingException"}
 QUOTA = {"VcpuLimitExceeded", "InstanceLimitExceeded", "VolumeLimitExceeded", "MaxSpotInstanceCountExceeded"}
 UNKNOWN = {"InternalError", "InternalFailure", "ServerInternal", "Unavailable", "ServiceUnavailable"}
-# 启动调用不做 SDK 重试：InsufficientInstanceCapacity 是 HTTP 500，默认会在占用数量时重试
+# 启动调用不做 SDK 重试：InsufficientInstanceCapacity 是 HTTP 500，默认会重试
 LAUNCH_CONFIG = Config(connect_timeout=5, read_timeout=20, retries={"total_max_attempts": 1})
 
-DEFAULT_INTERVAL = 30
-DEFAULT_CALL_BUDGET = 16   # 每个 tick 最多启动请求次数
-MAX_BATCH = 5              # 开通第一台后，一次最多再要几台
-FILL_WAIT = 5              # 刚开通实例，很快再来确认和继续申请
+DEFAULT_INTERVAL = 1            # 同一机型两次请求的最短间隔（秒）
+DEFAULT_CALLS_PER_MINUTE = 60   # EC2 限制 RunInstances 突发 5 次、持续每秒 2 次（按账号按区域）
+DEFAULT_RUN_MINUTES = 10
+MAX_BATCH = 5                   # 开通第一台后，一次最多再要几台
 CONFIRM_WAIT = 10
-SLOW_WAIT = 300            # 只剩配额或配置问题
+SLOW_WAIT = 300                 # 配额或配置问题
 MAX_THROTTLE_WAIT = 300
-LOST_CLAIM_SECONDS = 180   # 结果未知的请求，超过此时间仍查不到实例则退回数量
+SLEEP_IN_LAMBDA = 20            # 要等得比这久就结束本次执行
+RESOLVE_EVERY = 5               # 核对启动中的实例
+SAVE_EVERY = 5                  # 续租、写实时状态
+FLUSH_EVERY = 30                # 写统计
+LEASE_SECONDS = 120
+LOST_CLAIM_SECONDS = 180        # 结果未知的请求，超过此时间仍查不到实例则退回
+EXIT_MARGIN = 60                # 函数超时前留出的时间
 CACHE_SECONDS = {"settings": 60, "catalog": 60, "config": 30}
 _cache = {}
 
@@ -49,7 +57,8 @@ def handler(event, context):
     region = os.environ["AWS_REGION"]
     launch = awsx.client("ec2", region, config=LAUNCH_CONFIG)
     read = awsx.client("ec2", region)
-    return Tick(region, event, launch, read).run()
+    limit = context.get_remaining_time_in_millis() / 1000 - EXIT_MARGIN if context else None
+    return Tick(region, event, launch, read, limit=limit).run()
 
 
 def clear_cache():
@@ -64,15 +73,13 @@ def _cached(name, load):
 
 
 class Pacer:
-    """RunInstances 请求令牌桶是 5、每秒补 2，按账号按区域。这里自己控制在桶内并留余量。"""
+    """按设定速率发启动请求的令牌桶，给账号里其他调用留余量。"""
 
-    def __init__(self, budget, burst=4, rate=1.8, clock=time.monotonic, sleep=time.sleep):
-        self.budget, self.tokens, self.burst, self.rate = budget, float(burst), burst, rate
-        self.clock, self.sleep, self.last, self.used = clock, sleep, clock(), 0
+    def __init__(self, per_minute, burst=2, clock=time.monotonic, sleep=time.sleep):
+        self.rate, self.burst, self.tokens = per_minute / 60, burst, float(burst)
+        self.clock, self.sleep, self.last = clock, sleep, clock()
 
     def take(self):
-        if self.used >= self.budget:
-            return False
         current = self.clock()
         self.tokens = min(self.burst, self.tokens + (current - self.last) * self.rate)
         self.last = current
@@ -80,45 +87,102 @@ class Pacer:
             self.sleep((1 - self.tokens) / self.rate)
             self.tokens, self.last = 1.0, self.clock()
         self.tokens -= 1
-        self.used += 1
-        return True
 
 
 class Tick:
-    def __init__(self, region, event, launch_ec2, read_ec2, rng=random, pacer=None):
+    """一次执行。run_seconds=0 时只做一轮（测试和本地演示用）。"""
+
+    def __init__(self, region, event, launch_ec2, read_ec2, rng=random, pacer=None, run_seconds=None, limit=None,
+                 clock=time.monotonic, sleep=time.sleep):
         self.region, self.launch_ec2, self.read_ec2, self.rng = region, launch_ec2, read_ec2, rng
         self.lease, self.count = event["lease"], int(event.get("count", 0))
-        self.settings = _cached("settings", store.settings)
-        self.catalog = _cached("catalog", store.catalog)
-        self.config = _cached(f"config:{region}", lambda: store.region(region)) or {}
-        self.pacer = pacer or Pacer(int(self.settings.get("max_launch_calls_per_tick") or DEFAULT_CALL_BUDGET))
-        self.types_state = {}      # 机型 → 本轮结果
+        self.clock, self.sleep = clock, sleep
+        self.load()
+        seconds = run_seconds
+        if seconds is None:
+            seconds = int(self.settings.get("worker_run_minutes") or DEFAULT_RUN_MINUTES) * 60
+        self.deadline = clock() + (seconds if limit is None else min(seconds, limit))
+        self.own_pacer = pacer is None
+        self.hard_stop = float("inf") if limit is None else clock() + limit  # 函数超时前必须停
+        self.pacer = pacer or Pacer(self.calls_per_minute(), clock=clock, sleep=sleep)
+        self.next_at = {}          # 机型 → 下次尝试的时间
+        self.throttle_until = 0.0
+        self.throttles = 0
+        self.next_resolve = 0.0
+        self.saved_at = None
+        self.flushed_at = clock()
+        self.lost = False
+        self.open_claims = 0
+        self.waiting = set()       # 结果未知的 (任务, 机型)，核对前不再请求
+        self.previous = {}         # 机型 → 已写进实时状态的结果，状态变化时记事件
+        self.types_state = {}      # 机型 → 最近一次结果
         self.stats = {}            # (机型, 指标) → 数
         self.per_request = {}      # 任务 → [请求次数, 返回码, 说明]
-        self.preferred = {}        # 机型 → 本轮开成功的子网
+        self.preferred = {}        # 机型 → 开成功过的子网
         self.blocked = set()       # 本轮不再尝试的机型
         self.config_failures = {}
+        self.queue = 0
         self.launched = 0
-        self.throttled = False
 
-    # ------------------------------------------------------------ 主流程
+    def calls_per_minute(self):
+        return int(self.settings.get("launch_calls_per_minute") or DEFAULT_CALLS_PER_MINUTE)
+
+    def load(self):  # 缓存几十秒，长时间运行时也能看到控制台里的修改
+        self.settings = _cached("settings", store.settings)
+        self.catalog = _cached("catalog", store.catalog)
+        self.config = _cached(f"config:{self.region}", lambda: store.region(self.region)) or {}
+
+    # ------------------------------------------------------------ 主循环
     def run(self):
         live = store.live(self.region)
         if live.get("lease_token") != self.lease:
             return self.result(True)
-        waiting = self.resolve_claims()
-        requests = self.demand() if self.config.get("enabled", True) else []
-        if not requests and not waiting:
-            store.lease_save(self.region, self.lease,
-                             {"state": "idle", "lease_until": 0, "queue": 0, "types": {}, "last_tick_at": store.now()})
-            return self.result(True)
-        self.serve(requests, waiting)
-        state, wait, throttles = self.plan(requests, waiting, int(live.get("throttles") or 0))
-        self.save(state, wait, throttles, len(requests), live)
-        return self.result(False, wait)
+        self.throttles = int(live.get("throttles") or 0)
+        self.previous = dict(live.get("types") or {})
+        while True:
+            self.load()
+            if self.own_pacer:
+                self.pacer.rate = self.calls_per_minute() / 60
+            requests = self.step()
+            if requests is None:
+                self.flush()
+                store.lease_save(self.region, self.lease,
+                                 {"state": "idle", "lease_until": 0, "queue": 0, "types": {}, "last_tick_at": store.now()})
+                return self.result(True)
+            wait = self.next_wait(requests)
+            leaving = wait > SLEEP_IN_LAMBDA or self.clock() + wait >= self.deadline
+            if not self.heartbeat(wait, force=leaving):
+                self.flush()
+                return self.result(True)
+            if leaving:
+                self.flush()
+                return self.result(False, wait)
+            if self.clock() - self.flushed_at >= FLUSH_EVERY:
+                self.flush()
+            self.sleep(wait)
 
     def result(self, done, wait=1):
-        return {"lease": self.lease, "count": self.count + 1, "done": done, "waitSeconds": max(1, int(wait))}
+        return {"lease": self.lease, "count": self.count + 1, "done": done, "waitSeconds": max(1, int(round(wait)))}
+
+    def step(self):
+        """一轮：核对进行中的请求，给到时间的机型发请求。没有待办时返回 None。"""
+        if self.clock() >= self.next_resolve:
+            self.resolve_claims()
+            self.next_resolve = self.clock() + RESOLVE_EVERY
+        requests = self.demand() if self.config.get("enabled", True) else []
+        self.queue = len(requests)
+        if not requests and not self.open_claims:
+            return None
+        if requests and self.clock() >= self.throttle_until:
+            self.serve(requests)
+        return requests
+
+    def next_wait(self, requests):
+        now = self.clock()
+        due = [max(self.throttle_until, self.next_at.get(t, now)) for r in requests for t in r["hunt_types"]]
+        if self.open_claims:
+            due.append(self.next_resolve)
+        return max(0.0, min(due) - now) if due else CONFIRM_WAIT
 
     # ------------------------------------------------------------ 需求队列
     def demand(self):
@@ -130,8 +194,8 @@ class Tick:
                 continue
             if request.get("expires_at") and now >= int(request["expires_at"]):
                 continue
-            types = [t for t, n in request["need"].items()
-                     if request["held"].get(t, 0) < n and self.can_hunt(request, t)]
+            types = [t for t in request["need"]
+                     if int(request["remaining"].get(t, 0)) > 0 and self.can_hunt(request, t)]
             if types:
                 found.append(dict(request, hunt_types=types))
         return sorted(found, key=lambda r: (int(r.get("priority", 2)), r["created_at"], r["request_id"]))
@@ -146,28 +210,49 @@ class Tick:
         price = (item.get("prices") or {}).get(self.region)
         return price is not None and price <= cap
 
-    def serve(self, requests, waiting):
+    def interval(self, itype, requests):
+        """要这个机型的任务里最短的间隔；没单独设置的任务按默认间隔算。"""
+        default = int(self.settings.get("interval_seconds") or DEFAULT_INTERVAL)
+        return min(int(r.get("interval_seconds") or default) for r in requests if itype in r["hunt_types"])
+
+    def serve(self, requests):
+        now = self.clock()
+        self.blocked, self.config_failures = set(), {}
+        due = {t for r in requests for t in r["hunt_types"] if self.next_at.get(t, now) <= now}
+        outcomes = {}
         for request in requests:
             for itype in request["hunt_types"]:
-                rid = request["request_id"]
-                if self.throttled:
+                if self.throttle_until > self.clock() or self.lost or self.clock() >= self.hard_stop:
                     return
-                if itype in self.blocked or (rid, itype) in waiting or request["remaining"].get(itype, 0) <= 0:
+                if itype not in due or itype in self.blocked or (request["request_id"], itype) in self.waiting:
                     continue
-                self.fill(request, itype)
+                outcome = self.fill(request, itype)
+                if outcome:
+                    outcomes[itype] = outcome
+        for itype in due:
+            if outcomes.get(itype) in ("quota", "config"):
+                self.next_at[itype] = now + SLOW_WAIT
+            else:
+                self.next_at[itype] = now + self.interval(itype, requests) * self.rng.uniform(0.8, 1.2)
 
     def fill(self, request, itype):
-        """先申请 1 台试探，成功后分批继续申请，直到任务数量分配完或本区域容量不足。"""
+        """先申请 1 台试探，成功后分批继续，直到缺口补齐或本区域没有容量。返回最后一次的结果。"""
         rid, size = request["request_id"], 1
-        while request["remaining"].get(itype, 0) > 0:
-            batch = min(size, int(request["remaining"][itype]), MAX_BATCH)
-            token = uuid.uuid4().hex
-            claim = store.claim(rid, self.region, itype, batch, token)
-            if not claim:
-                return  # 数量已分配给其他区域，或任务刚被暂停
+        while True:
+            meta = store.get_request(rid)  # 别的区域可能刚补上，一致性读缺口
+            if not meta or meta["status"] != "running":
+                return None
+            short = int(meta["remaining"].get(itype, 0))
+            if short <= 0:
+                return None
+            batch = min(size, short, MAX_BATCH)
+            claim = store.claim(rid, self.region, itype, batch, uuid.uuid4().hex)
             outcome = self.launch(request, itype, claim)
+            if outcome == "stopped":
+                return None
             if outcome == "launched":
-                request["remaining"][itype] -= int(claim["n"])
+                if not claim.get("counted"):
+                    return outcome  # 台数没记上，先停下，核对时再扣
                 size = MAX_BATCH
                 continue
             if outcome == "quota" and batch > 1:
@@ -180,16 +265,16 @@ class Tick:
                     self.blocked.add(itype)
             elif outcome != "unknown":
                 self.blocked.add(itype)
-            return
+            return outcome
 
     def launch(self, request, itype, claim):
-        """按可用区依次请求。返回 launched / empty / quota / config / throttled / unknown / budget。"""
+        """按可用区依次请求。返回 launched / empty / quota / config / throttled / unknown / stopped。"""
         rid = request["request_id"]
         template = (self.config.get("template_overrides") or {}).get(itype) or self.config.get("template") or {}
         azs = set((self.catalog.get(itype, {}).get("offered") or {}).get(self.region) or [])
         subnets = [s for s in self.config.get("subnets", []) if s["az_id"] in azs]
         if subnets:
-            start = self.count % len(subnets)  # 每轮从不同可用区开始
+            start = self.count % len(subnets)  # 每次执行从不同可用区开始
             subnets = subnets[start:] + subnets[:start]
             if itype in self.preferred:
                 subnets.sort(key=lambda s: s["subnet_id"] != self.preferred[itype])
@@ -199,32 +284,37 @@ class Tick:
             return self.note(rid, itype, "config", "NotConfigured", what, calls=0)
         code, message = "InsufficientInstanceCapacity", ""
         for index, subnet in enumerate(subnets):
-            if not self.pacer.take():
+            if self.clock() >= self.hard_stop:  # 速率设得很低时一轮也可能很长
                 store.claim_release(claim)
-                return "budget"
+                return "stopped"
+            self.pacer.take()
+            self.heartbeat(0)  # 按速率发送可能要几秒，期间续租
             self.stats_add(itype, "attempts")
             try:
                 resp = self.launch_ec2.run_instances(**self.params(request, itype, claim, template, subnet, index))
             except ClientError as err:
                 code, message = err.response["Error"]["Code"], err.response["Error"].get("Message", "")
                 if code in CAPACITY or code in AZ_LOCAL:
+                    self.throttles = 0
                     self.stats_add(itype, "no_capacity")
                     self.note(rid, itype, "empty", code, message)
                     continue
                 if code in UNKNOWN:
-                    return self.note(rid, itype, "unknown", code, message)  # 可能已创建：保留占用，下轮按标签核对
+                    return self.unknown(rid, itype, code, message)  # 可能已创建：保留占用，按标签核对
                 store.claim_release(claim)
                 if code in THROTTLE:
-                    self.throttled = True
+                    self.back_off()
                     self.stats_add(itype, "throttled")
                     return self.note(rid, itype, "throttled", code, message)
                 kind = "quota" if code in QUOTA else "config"
                 self.stats_add(itype, kind)
                 return self.note(rid, itype, kind, code, message)
             except BotoCoreError as err:  # 超时或连接中断：结果未知，绝不能换可用区再开
-                return self.note(rid, itype, "unknown", type(err).__name__, str(err))
+                return self.unknown(rid, itype, type(err).__name__, str(err))
             ids = [i["InstanceId"] for i in resp["Instances"]]
             store.claim_launched(claim, ids)
+            self.open_claims += 1
+            self.throttles = 0
             self.preferred[itype] = subnet["subnet_id"]
             self.launched += len(ids)
             self.stats_add(itype, "launched", len(ids))
@@ -232,6 +322,16 @@ class Tick:
             return self.note(rid, itype, "launched", "Launched", ", ".join(ids))
         store.claim_release(claim)
         return "empty"
+
+    def unknown(self, rid, itype, code, message):
+        self.open_claims += 1
+        self.waiting.add((rid, itype))
+        return self.note(rid, itype, "unknown", code, message)
+
+    def back_off(self):
+        self.throttles += 1
+        base = max(5, int(self.settings.get("interval_seconds") or DEFAULT_INTERVAL))
+        self.throttle_until = self.clock() + min(MAX_THROTTLE_WAIT, base * 2 ** min(self.throttles, 6))
 
     def params(self, request, itype, claim, template, subnet, index):
         rid, token = request["request_id"], claim["token"]
@@ -268,12 +368,13 @@ class Tick:
 
     # ------------------------------------------------------------ 结清占用
     def resolve_claims(self):
-        """返回仍在等待中的 (任务, 机型)。暂停或取消之后开通的实例也照样记录。"""
-        waiting = set()
+        """结清进行中的请求。暂停或取消之后开通的实例也照样记录。"""
+        self.waiting, self.open_claims = set(), 0
         for claim in store.region_claims(self.region):
             if self.resolve(claim) == "waiting":
-                waiting.add((claim["request_id"], claim["instance_type"]))
-        return waiting
+                self.open_claims += 1
+                if not claim.get("instance_ids"):
+                    self.waiting.add((claim["request_id"], claim["instance_type"]))
 
     def resolve(self, claim):
         rid, itype = claim["request_id"], claim["instance_type"]
@@ -295,15 +396,17 @@ class Tick:
             if age < LOST_CLAIM_SECONDS:
                 return "waiting"
             if store.claim_release(claim):
-                store.event("info", f"{self.region} 请求结果未知且未查到实例，占用的数量已退回", rid, self.region)
+                store.event("info", f"{self.region} 请求结果未知且未查到实例，这次请求作废", rid, self.region)
             return "released"
         alive = [i for i in found if i["State"]["Name"] not in ("shutting-down", "terminated")]
         if any(i["State"]["Name"] == "pending" for i in alive):
+            if "counted" in claim and not claim["counted"]:  # 补记“启动中”，别的区域就不会再补
+                store.claim_launched(claim, [i["InstanceId"] for i in alive])
             return "waiting"
         if not alive:
             reason = (found[0].get("StateReason") or {}).get("Code", "terminated")
             if store.claim_release(claim):
-                store.event("info", f"{self.region} 实例未能运行（{reason}），占用的数量已退回", rid, self.region)
+                store.event("info", f"{self.region} 实例未能运行（{reason}），台数已退回", rid, self.region)
             return "released"
         request = store.get_request(rid) or {}
         nodes = [self.node(i, itype, request) for i in alive]
@@ -332,6 +435,8 @@ class Tick:
             "ssh_user": self.ssh_user(instance.get("ImageId")), "request_id": request.get("request_id", ""),
             "owner": request.get("owner", ""), "assignee": "", "note": "", "state": "running",
             "launched_at": store.iso(launched.timestamp()) if launched else store.iso(),
+            "registered_at": store.now(),  # 超额判断用
+            "region_weight": store.num((self.config.get("weights") or {}).get(itype, 0)),
             "price_hour": price, "tags": {t["Key"]: t["Value"] for t in instance.get("Tags", [])},
         }
 
@@ -349,42 +454,46 @@ class Tick:
             return "ubuntu" if not images or "ubuntu" in name else "ec2-user"
         return _cached(f"catalog:image:{image_id}", load)
 
-    # ------------------------------------------------------------ 节奏和状态
-    def plan(self, requests, waiting, throttles):
-        intervals = [int(r["interval_seconds"]) for r in requests if r.get("interval_seconds")]
-        interval = min(intervals) if intervals else int(self.settings.get("interval_seconds") or DEFAULT_INTERVAL)
-        jittered = interval * self.rng.uniform(0.8, 1.2)
+    # ------------------------------------------------------------ 状态和统计
+    def state(self):
         states = {s["state"] for s in self.types_state.values()}
-        if self.throttled:
-            return "throttled", min(MAX_THROTTLE_WAIT, interval * 2 ** min(throttles + 1, 6)), throttles + 1
-        if self.launched:
-            return "launching", FILL_WAIT, 0
-        if "confirming" in states or waiting:
-            return "confirming", CONFIRM_WAIT, 0
-        if "no_capacity" in states:
-            return "hunting", jittered, 0
-        if "quota" in states:
-            return "quota", SLOW_WAIT, 0
-        if "error" in states:
-            return "error", SLOW_WAIT, 0
-        return "waiting", jittered, 0  # 数量均已分配给其他区域
+        if self.throttle_until > self.clock():
+            return "throttled"
+        if self.launched and self.open_claims:
+            return "launching"
+        for name, label in (("confirming", "confirming"), ("no_capacity", "hunting"), ("quota", "quota"),
+                            ("error", "error")):
+            if name in states:
+                return label
+        return "confirming" if self.open_claims else "waiting"  # waiting：缺口都在启动中
 
-    def save(self, state, wait, throttles, queue, previous):
-        types = dict(previous.get("types") or {})
-        types.update(self.types_state)
-        store.lease_save(self.region, self.lease, {
-            "state": state, "types": types, "queue": queue, "throttles": throttles, "last_tick_at": store.now(),
-            "next_tick_at": store.now() + int(wait), "lease_until": store.now() + int(wait) + 120,
-        })
+    def heartbeat(self, wait, force=False):
+        """续租并写实时状态。租约被接管时返回 False。"""
+        now = self.clock()
+        if not force and self.saved_at is not None and now - self.saved_at < SAVE_EVERY:
+            return not self.lost
+        ok = store.lease_save(self.region, self.lease, {
+            "state": self.state(), "types": dict(self.previous, **self.types_state), "queue": self.queue,
+            "throttles": self.throttles, "last_tick_at": store.now(), "next_tick_at": store.now() + int(wait),
+            "lease_until": store.now() + int(wait) + LEASE_SECONDS})
+        self.saved_at, self.lost = now, not ok
+        return ok
+
+    def flush(self):
+        """写统计、任务在本区域的请求次数，配额和配置问题只在状态变化时记一次事件。"""
+        self.flushed_at = self.clock()
         store.add_stats(self.region, self.stats)
+        self.stats = {}
         for rid, (calls, code, message) in self.per_request.items():
-            fields = {"region": self.region, "state": state, "last_at": store.iso()}
+            fields = {"region": self.region, "state": self.state(), "last_at": store.iso()}
             if code:
                 fields.update(last_code=code, last_message=message)
             store.update(store.req_pk(rid), f"RGN#{self.region}", fields, add={"attempts": calls} if calls else None)
+        self.per_request = {}
         for itype, result in self.types_state.items():
-            old = (previous.get("types") or {}).get(itype, {}).get("state")
+            old = (self.previous.get(itype) or {}).get("state")
             if result["state"] in ("quota", "error") and old != result["state"]:
                 hint = "配额不足，在控制台“配额”页申请" if result["state"] == "quota" else "配置或权限错误"
                 store.event("error", f"{self.region} {itype} {hint}：{result['code']} {result['message']}",
                             name=self.region)
+            self.previous[itype] = result

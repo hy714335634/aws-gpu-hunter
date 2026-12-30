@@ -94,7 +94,7 @@
   function short(t) { var p = t.split("."); return p[1] === "48xlarge" ? p[0] : t; }
   function chip(kind, label, live) { return h("span", { class: "chip " + kind }, live ? h("span", { class: "live" }) : null, label); }
   var REQ = { running: ["run", "进行中"], paused: ["warn", "已暂停"], satisfied: ["ok", "已满足"], cancelled: ["", "已取消"], expired: ["", "已过期"] };
-  var LIVE = { starting: ["run", "启动中"], hunting: ["run", "申请中"], launching: ["ok", "实例启动中"], confirming: ["run", "确认中"], throttled: ["warn", "限流退避"], quota: ["warn", "配额不足"], error: ["bad", "配置错误"], waiting: ["", "待分配"], idle: ["", "空闲"], start_error: ["bad", "启动失败"] };
+  var LIVE = { starting: ["run", "启动中"], hunting: ["run", "申请中"], launching: ["ok", "实例启动中"], confirming: ["run", "确认中"], throttled: ["warn", "限流退避"], quota: ["warn", "配额不足"], error: ["bad", "配置错误"], waiting: ["", "等待实例启动"], idle: ["", "空闲"], start_error: ["bad", "启动失败"] };
   var NODE = { running: ["ok", "运行中"], pending: ["run", "启动中"], stopping: ["warn", "停止中"], stopped: ["warn", "已停止"], "shutting-down": ["", "释放中"], terminated: ["", "已终止"] };
   var CELL = { no_capacity: "容量不足", launched: "已开通", quota: "配额不足", error: "配置错误", throttled: "限流", confirming: "确认中" };
   var CODE = { InsufficientInstanceCapacity: "容量不足", RequestLimitExceeded: "API 限流", VcpuLimitExceeded: "vCPU 配额不足", InstanceLimitExceeded: "实例配额不足", Launched: "已开通", Unsupported: "可用区不支持", UnauthorizedOperation: "权限不足", NotConfigured: "缺模板或子网" };
@@ -321,6 +321,23 @@
       });
   }
 
+  /* ---------- 超额实例：开通台数超过需求时，要在确认时间内点“确认保留”，否则自动释放 ---------- */
+  function extraPending(n) { return !!n.overflow && n.overflow.state === "pending" && n.state !== "terminated" && n.state !== "shutting-down"; }
+  function countdown(deadline) { var s = Math.max(0, Math.round(deadline - Date.now() / 1000)); return Math.floor(s / 60) + ":" + ("0" + s % 60).slice(-2); }
+  function extraMark(n) {
+    if (extraPending(n)) return h("span", { class: "sub extra" }, chip("warn", "超额 · " + countdown(n.overflow.deadline) + " 后释放"),
+      btn("确认保留", function (e) { keep([n], e.currentTarget); }, "small primary"));
+    return n.overflow && n.overflow.state === "kept" ? h("span", { class: "sub" }, "超额，已由 " + (n.overflow.by || "—") + " 确认保留") : null;
+  }
+  function keep(list, button) {
+    var ids = list.filter(extraPending).map(function (n) { return n.instance_id; });
+    if (!ids.length) return toast("所选节点没有待确认的超额实例", true);
+    act(button, api("POST", "nodes/confirm", { ids: ids }), function (d) {
+      toast("已确认保留 " + d.confirmed.length + " 台" + (d.skipped.length ? "；" + d.skipped.length + " 台已在释放中" : ""), d.skipped.length > 0);
+      refreshNow();
+    });
+  }
+
   /* ---------- GPU 闲置与容量预留 ---------- */
   var RESV = { queued: ["run", "排队中"], creating: ["run", "创建中"], waiting_capacity: ["warn", "等待容量"], binding: ["run", "绑定中"], active: ["ok", "已预留"], failed: ["bad", "预留失败"], cancelled: ["", "已取消"], ended: ["", "已结束"] };
   var PROBE = { busy: ["ok", "使用中"], quiet: ["", "空闲"], idle: ["warn", "闲置"], waiting: ["", "等待探针"], no_data: ["", "无数据"], no_gpu: ["", "无 GPU"] };
@@ -369,14 +386,17 @@
   }
   function nodeDrawer(n) {
     var d = $("drawer"), same = d.open && d.dataset.node === n.instance_id, keep = same ? d.querySelector(".d-body").scrollTop : 0;
-    var shown = JSON.stringify([n.state, n.private_ip, n.price_hour, n.assignee, n.owner, n.probe, n.reservation]);
+    var shown = JSON.stringify([n.state, n.private_ip, n.price_hour, n.assignee, n.owner, n.probe, n.reservation, n.overflow]);
     if (same && d.shown === shown) return;  // 内容没变就不重画，免得焦点和选中的文字丢掉
     var p = n.probe || { state: "waiting" }, r = n.reservation, running = n.state === "running";
     var gpu = h("section", { class: "panel" }, h("header", {}, h("h2", {}, "GPU 利用率"), running ? chip((PROBE[p.state] || [""])[0], probeLabel(p)) : status(NODE, n.state)), h("div", { class: "body stack" }, gpuBody(n, p)));
     var resv = h("section", { class: "panel" }, h("header", {}, h("h2", {}, "按需容量预留（ODCR）"), r ? chip(RESV[r.state][0], r.cancel_requested ? "取消中" : RESV[r.state][1]) : null,
       holding(r) && !r.cancel_requested ? btn("取消预留", function () { unreserve([n]); }, "small") : null,
       running && !holding(r) ? btn(r && r.state === "failed" ? "重试" : "创建容量预留", function () { reserve([n]); }, "small primary", "lock") : null), h("div", { class: "body stack" }, reservationBody(n, r)));
-    drawer(n.instance_type + " · " + n.az, [h("p", { class: "hint" }, h("span", { class: "mono" }, n.instance_id), " · " + n.private_ip + (n.price_hour ? " · " + money(n.price_hour) + "/小时" : "") + (n.assignee ? " · 使用人 " + n.assignee : " · 申请人 " + (n.owner || "—"))), gpu, resv]);
+    var extra = extraPending(n) ? h("section", { class: "panel" }, h("header", {}, h("h2", {}, "超出需求"), chip("warn", clock(n.overflow.deadline) + " 前确认"),
+      btn("确认保留", function (e) { keep([n], e.currentTarget); }, "small primary")), h("div", { class: "body stack" },
+      h("p", {}, n.overflow.reason), h("p", { class: "hint" }, "到时不确认，平台会终止实例，数据随之删除。"))) : null;
+    drawer(n.instance_type + " · " + n.az, [h("p", { class: "hint" }, h("span", { class: "mono" }, n.instance_id), " · " + n.private_ip + (n.price_hour ? " · " + money(n.price_hour) + "/小时" : "") + (n.assignee ? " · 使用人 " + n.assignee : " · 申请人 " + (n.owner || "—"))), extra, gpu, resv]);
     d.dataset.node = n.instance_id;
     d.shown = shown;
     d.querySelector(".d-body").scrollTop = keep;
@@ -461,7 +481,7 @@
     return h("div", { class: "prog" + (big ? " big" : "") }, h("span", { class: "t" }, big ? type : short(type)),
       h("span", { class: "track", role: "progressbar", "aria-label": type + " 进度", "aria-valuenow": held, "aria-valuemin": 0, "aria-valuemax": need },
         h("span", { class: "held", style: { width: pct(held) } }), h("span", { class: "fly", style: { width: pct(fly) } })),
-      h("span", { class: "n" }, held + "/" + need + (big ? "" : "") + (big && fly ? "，" + fly + " 启动中" : "")));
+      h("span", { class: "n" }, held + "/" + need + (big && fly ? "，" + fly + " 启动中" : "") + (big && (req.extra || {})[type] ? "，超额 " + req.extra[type] : "")));
   }
   function timeline(events, withRequest) {
     if (!events.length) return h("div", { class: "empty" }, "尚无事件。容量不足属正常情况，仅计入请求次数。");
@@ -698,7 +718,9 @@
             open ? btn("取消任务", function () { cancelRequest(r.request_id); }, "danger") : null));
           fill(parts.bars, h("div", { class: "body stack" }, Object.keys(r.need).map(function (t) {
             var left = r.need[t] - (r.held[t] || 0);
-            return h("div", {}, progress(r, t, true), h("span", { class: "sub" }, left <= 0 ? "已全部开通" : "尚缺 " + left + " 台" + (r.ahead[t] ? "；排在 " + r.ahead[t] + " 个任务后面" : r.status === "running" ? "；队列首位" : "")));
+            var extra = (r.extra || {})[t];
+            var waiting = d.nodes.filter(function (n) { return n.instance_type === t && extraPending(n); }).length;
+            return h("div", {}, progress(r, t, true), h("span", { class: "sub" }, left <= 0 ? "已全部开通" + (extra ? "，超出 " + extra + " 台" + (waiting ? "，其中 " + waiting + " 台需在节点上确认保留" : "（已确认保留）") : "") : "尚缺 " + left + " 台" + (r.ahead[t] ? "；排在 " + r.ahead[t] + " 个任务后面" : r.status === "running" ? "；队列首位" : "")));
           })));
           board(d);
           fill(parts.nodes, d.nodes.length ? nodeTable(d.nodes) : h("div", { class: "empty" }, "尚未开通实例。开通后这里显示 IP、登录命令和费用。"));
@@ -732,7 +754,7 @@
   function nodeTable(nodes) {
     return h("div", { class: "tw" }, h("table", {}, h("thead", {}, h("tr", {}, ["实例", "私网 IP", "运行", "费用", ""].map(function (c) { return h("th", {}, c); }))),
       h("tbody", {}, nodes.map(function (n) {
-        return h("tr", {}, h("td", {}, h("span", { class: "mono" }, n.instance_id), h("span", { class: "sub" }, n.instance_type + " · " + n.az + " · " + (NODE[n.state] || ["", n.state])[1])),
+        return h("tr", {}, h("td", {}, h("span", { class: "mono" }, n.instance_id), h("span", { class: "sub" }, n.instance_type + " · " + n.az + " · " + (NODE[n.state] || ["", n.state])[1]), extraMark(n)),
           h("td", {}, copyCell(n.private_ip, "私网 IP")), h("td", {}, dur(n.hours)), h("td", {}, money(n.cost)),
           h("td", {}, iconBtn("copy", "复制", function (e) { copyMenu(e.currentTarget, [n]); }),
             n.state === "running" || n.state === "pending" || n.state === "stopped" ? iconBtn("power", "释放", function () { release([n]); }) : null));
@@ -744,7 +766,7 @@
       var types = Object.keys(r.need).concat(enabled.filter(function (t) { return !(t in r.need); })), inputs = {};
       var prio = select([["1", "高"], ["2", "中"], ["3", "低"]], String(r.priority || 2), function () {}, "优先级");
       var price = h("input", { type: "number", min: 0, step: 0.01, value: r.max_price || "", placeholder: "不限" });
-      var interval = h("input", { type: "number", min: 5, max: 600, value: r.interval_seconds || "", placeholder: "默认" });
+      var interval = h("input", { type: "number", min: 1, max: 600, value: r.interval_seconds || "", placeholder: "默认" });
       var expire = h("input", { type: "number", min: 0, max: 720, value: "", placeholder: r.expires_at ? "保持 " + clock(r.expires_at) : "不过期" });
       var title = h("input", { value: r.title || "" });
       var scope = regionPicker(cat, r.regions);
@@ -790,7 +812,7 @@
       var counts = {}, check = h("div", { class: "stack" }), timer = null, seq = 0;
       var price = h("input", { type: "number", min: 0, step: 0.01, placeholder: "不限", oninput: queue });
       var prio = "2", expire = h("input", { type: "number", min: 0, max: 720, value: last.expire || 0 });
-      var interval = h("input", { type: "number", min: 5, max: 600, placeholder: "默认" });
+      var interval = h("input", { type: "number", min: 1, max: 600, placeholder: "默认" });
       var tags = h("textarea", { rows: 2, placeholder: "team=ai\nproject=demo" });
       var scope = regionPicker(cat, null, queue);
       function items() { var out = {}; for (var t in counts) { var v = Number(counts[t].value || 0); if (v > 0) out[t] = v; } return out; }
@@ -843,12 +865,12 @@
     load: function () { return api("GET", "nodes"); },
     mount: function (root) {
       var ui = S.cache.nodes || (S.cache.nodes = { state: "live", q: "", region: "", type: "", owner: "", sort: "launched_at", dir: -1, sel: {} });
-      if (S.arg === "idle" || S.arg === "reserved") ui.state = S.arg;
+      if (S.arg === "idle" || S.arg === "reserved" || S.arg === "extra") ui.state = S.arg;
       var summary = h("dl", { class: "figures" }), table = h("div"), bulk = h("div", { class: "toolbar" }), filters = h("div", { class: "toolbar" }), last = null, filled = "";
       fill(root, filters, summary, h("section", { class: "panel" }, h("header", {}, bulk), table));
       function frame(d) {
         var uniq = function (k) { return Object.keys(d.nodes.reduce(function (a, n) { if (n[k]) a[n[k]] = 1; return a; }, {})).sort(); };
-        fill(filters, segmented([["live", "未终止"], ["running", "运行中"], ["idle", "闲置"], ["reserved", "有预留"], ["terminated", "已终止"], ["all", "全部"]], ui.state, function (v) { ui.state = v; draw(); }, "状态"),
+        fill(filters, segmented([["live", "未终止"], ["running", "运行中"], ["idle", "闲置"], ["reserved", "有预留"], ["extra", "超额"], ["terminated", "已终止"], ["all", "全部"]], ui.state, function (v) { ui.state = v; draw(); }, "状态"),
           searchBox(ui.q, "搜实例、IP、使用人、备注", function (v) { ui.q = v; draw(); }),
           select([["", "全部区域"]].concat(uniq("region").map(function (x) { return [x, x]; })), ui.region, function (v) { ui.region = v; draw(); }, "区域"),
           select([["", "全部机型"]].concat(uniq("instance_type").map(function (x) { return [x, x]; })), ui.type, function (v) { ui.type = v; draw(); }, "机型"),
@@ -864,6 +886,7 @@
           if (ui.state === "running" && n.state !== "running") return false;
           if (ui.state === "idle" && !(n.state === "running" && n.probe && n.probe.state === "idle")) return false;
           if (ui.state === "reserved" && !reserved) return false;
+          if (ui.state === "extra" && !extraPending(n)) return false;
           if (ui.state === "terminated" && n.state !== "terminated") return false;
           if (ui.region && n.region !== ui.region) return false;
           if (ui.type && n.instance_type !== ui.type) return false;
@@ -886,7 +909,7 @@
         var done = n.state === "terminated";
         return h("tr", { class: (ui.sel[n.instance_id] ? "sel" : "") + (done && !holding(n.reservation) ? " off" : "") },
           h("td", {}, h("input", { type: "checkbox", "aria-label": "选择 " + n.instance_id, checked: !!ui.sel[n.instance_id], onchange: function (e) { if (e.target.checked) ui.sel[n.instance_id] = true; else delete ui.sel[n.instance_id]; draw(); } })),
-          h("td", {}, copyCell(n.instance_id, "实例 ID"), h("span", { class: "sub" }, n.instance_type + " · " + n.az), h("span", { class: "sub" }, status(NODE, n.state), n.released_by ? " " + n.released_by + " 释放" : "")),
+          h("td", {}, copyCell(n.instance_id, "实例 ID"), h("span", { class: "sub" }, n.instance_type + " · " + n.az), h("span", { class: "sub" }, status(NODE, n.state), n.released_by ? " " + n.released_by + " 释放" : ""), extraMark(n)),
           h("td", {}, copyCell(n.private_ip, "私网 IP"), h("span", { class: "sub" }, n.ssh_user + " · 密钥 " + (n.key_name || "—"))),
           h("td", {}, probeCell(n)),
           h("td", {}, reservationCell(n)),
@@ -898,6 +921,7 @@
           h("td", {}, iconBtn("copy", "复制交接信息", function () { copy(handoff(n), "交接信息"); }), iconBtn("more", "更多", function (e) {
             var anchor = e.currentTarget;
             menu(anchor, [["GPU 和预留详情", function () { nodeDrawer(n); }, "gauge"],
+              extraPending(n) ? ["确认保留超额实例", function () { keep([n]); }, "check"] : null,
               n.state === "running" && !holding(n.reservation) ? ["创建容量预留", function () { reserve([n]); }, "lock"] : null,
               holding(n.reservation) ? ["取消容量预留", function () { unreserve([n]); }, "x"] : null,
               ["复制…", function () { copyMenu(anchor, [n]); }, "copy"], ["分配使用人", function () { assign([n]); }],
@@ -917,10 +941,12 @@
           fill(summary, figure("筛选出", list.length + " 台"), figure("运行中", live.filter(function (n) { return n.state === "running"; }).length, Object.keys(byType).map(function (t) { return short(t) + " " + byType[t]; }).join(" · ")),
             last.idle.enabled ? figure("GPU 闲置", idling.length, idling.length ? money(sumPrice(idling)) + "/小时" : "超过 " + last.idle.minutes + " 分钟才算") : null,
             figure("容量预留", reserved.length, empty.length ? empty.length + " 个空置" : ""),
+            list.some(extraPending) ? figure("超额待确认", list.filter(extraPending).length, "到时自动释放") : null,
             figure("当前费用", money(sumPrice(live) + sumPrice(empty.filter(function (n) { return n.state === "terminated"; }))), "/小时"),
             figure("累计费用", money(list.reduce(function (a, n) { return a + n.cost; }, 0), 0)), figure("最长运行", live.length ? dur(Math.max.apply(null, live.map(function (n) { return n.hours; }))) : "—"));
           fill(bulk, h("h2", {}, picked.length ? "已选 " + picked.length + " 台" : "节点"), h("span", { class: "grow" }),
             btn(picked.length ? "复制所选" : "复制全部", function (e) { copyMenu(e.currentTarget, picked.length ? picked : list); }, "", "copy"),
+            picked.some(extraPending) ? btn("确认保留", function (e) { keep(picked, e.currentTarget); }, "primary", "check") : null,
             btn("分配使用人", function () { if (!picked.length) return toast("请先选择节点", true); assign(picked); }),
             btn("创建容量预留", function () { if (!picked.length) return toast("请先选择节点", true); reserve(picked); }, "", "lock"),
             picked.some(function (n) { return holding(n.reservation); }) ? btn("取消预留", function () { unreserve(picked); }) : null,
@@ -971,7 +997,7 @@
           act(e.currentTarget, api("POST", "catalog", { types: last.types.map(function (t) { return t.type; }).slice(0, 10) }), function () { toast("已刷新支持区域和价格"); refreshNow(); });
         }, "", "refresh")), typesBox),
         h("section", { class: "panel" }, h("header", {}, h("h2", {}, "区域和优先级权重"), h("label", { class: "row" }, h("input", { type: "checkbox", checked: only, onchange: function (e) { only = e.target.checked; drawMatrix(); } }), "仅显示支持的区域"),
-          h("span", { class: "hint" }, "权重 0 到 1，目前只用来展示成功率；每开通一台增加 1 ÷ 支持该机型的区域数。")), matrixBox, save));
+          h("span", { class: "hint" }, "权重 0 到 1，每开通一台增加 1 ÷ 支持该机型的区域数；超出需求时，权重低的区域先释放。")), matrixBox, save));
       function drawTypes() {
         fill(typesBox, last.types.length ? h("div", { class: "tw" }, h("table", {}, h("thead", {}, h("tr", {}, ["启用", "机型", "GPU", "vCPU / 内存", "支持区域", "单价（美元/小时）", "镜像覆盖", ""].map(function (c) { return h("th", {}, c); }))),
           h("tbody", {}, last.types.map(function (t) {
@@ -1196,13 +1222,15 @@
       function field(label, input, hint) { return h("label", { class: "field" }, h("span", {}, label), input, hint ? h("small", {}, hint) : null); }
       function num(value, min, max) { return h("input", { type: "number", value: value, min: min, max: max }); }
       function runForm(s) {
-        var interval = num(s.interval_seconds, 5, 600), count = num(s.max_count_per_type, 1, 64), calls = num(s.max_launch_calls_per_tick, 4, 40), expire = num(s.default_expire_hours, 0, 720);
+        var interval = num(s.interval_seconds, 1, 600), count = num(s.max_count_per_type, 1, 64), rate = num(s.launch_calls_per_minute, 6, 120), expire = num(s.default_expire_hours, 0, 720);
+        var minutes = num(s.worker_run_minutes, 1, 14), confirm = num(s.overflow_confirm_minutes, 1, 60);
         var host = h("input", { value: s.bastion.host, placeholder: "10.0.0.10" }), user = h("input", { value: s.bastion.user });
-        fill(boxes.run, h("div", { class: "form-grid" }, field("默认轮询间隔（秒）", interval, "区域循环按本区域任务里最短的间隔运行"), field("单个任务每机型上限（台）", count),
-          field("每区域每轮最多请求次数", calls, "EC2 限制 RunInstances 突发 5 次、每秒补 2 次"), field("新任务默认有效期（小时）", expire, "0 表示不过期"),
+        fill(boxes.run, h("div", { class: "form-grid" }, field("默认轮询间隔（秒）", interval, "同一机型两次请求的最短间隔"), field("每区域请求速率上限（次/分钟）", rate, "EC2 限制每账号每区域持续每秒 2 次（120 次/分钟）"),
+          field("单次运行最长时间（分钟）", minutes, "实例申请函数一次持续多久；没有待办时提前结束"), field("超额确认时间（分钟）", confirm, "超出需求的实例到时未确认就自动释放"),
+          field("单个任务每机型上限（台）", count), field("新任务默认有效期（小时）", expire, "0 表示不过期"),
           field("堡垒机地址", host, "用于生成可复制的登录命令"), field("堡垒机用户", user)),
           h("div", { class: "row end" }, btn("保存", function (e) {
-            act(e.currentTarget, api("PATCH", "settings", { interval_seconds: Number(interval.value), max_count_per_type: Number(count.value), max_launch_calls_per_tick: Number(calls.value), default_expire_hours: Number(expire.value), bastion: { host: host.value.trim(), user: user.value.trim() || "ec2-user" } }), function () { toast("已保存，1 分钟内生效"); });
+            act(e.currentTarget, api("PATCH", "settings", { interval_seconds: Number(interval.value), max_count_per_type: Number(count.value), launch_calls_per_minute: Number(rate.value), worker_run_minutes: Number(minutes.value), overflow_confirm_minutes: Number(confirm.value), default_expire_hours: Number(expire.value), bastion: { host: host.value.trim(), user: user.value.trim() || "ec2-user" } }), function () { toast("已保存，1 分钟内生效"); });
           }, "primary")));
       }
       function idleForm(s) {
@@ -1242,7 +1270,7 @@
         fill(boxes.notify, h("div", { class: "row" }, field("主题所在区域", region), btn("刷新主题", loadTopics, "small", "refresh")), topics,
           h("div", { class: "field" }, h("span", {}, "发哪些事件"), h("div", { class: "checks" }, events.map(function (e, i) { return h("label", {}, checks[i], e[1]); }))),
           h("div", { class: "form-grid" }, field("每日汇总（本地时间）", digest, "列出运行中的实例、时长和费用"), field("运行超过多少小时提醒（0 不提醒）", longrun)),
-          h("p", { class: "hint" }, "群机器人（飞书、企业微信、钉钉、Slack）的地址是密钥，用 aws ssm put-parameter 写到 /gpu-hunter/webhook-url。"), result,
+          h("p", { class: "hint" }, "超额实例的确认提醒和自动释放通知总会发送。群机器人（飞书、企业微信、钉钉、Slack）的地址是密钥，用 aws ssm put-parameter 写到 /gpu-hunter/webhook-url。"), result,
           h("div", { class: "row end" }, btn("发送测试消息", function (e) {
             var button = e.currentTarget, before = settings.last_test ? settings.last_test.at : "";
             if (!chosen) return toast("先选一个主题", true);

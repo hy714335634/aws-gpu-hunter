@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # 第 5 步：把各区域的资源 ID 和全局设置写进状态表，再让控制器查询机型规格、支持的可用区、价格和初始权重。
 # 资源 ID 每次刷新；启用开关、权重、密钥对、模板版本和通知设置只在没有时写入，不覆盖控制台里改过的值。
-# 附加标签、放行的机型和通知主题每次按配置写入。轮询间隔、台数上限、有效期、闲置检测和堡垒机地址：首次部署写入，
+# 附加标签、放行的机型和通知主题每次按配置写入。轮询间隔、请求速率、单次运行时间、超额确认时间、台数上限、有效期、
+# 闲置检测和堡垒机地址：首次部署写入，
 # 之后只有 config.env 里改了值才覆盖控制台里的设置。
 # 实例只开在私有子网里，放 NAT 的公有子网不写进区域配置。
 # 初始权重 = 0.5 × Spot placement score/10 + 0.3 × min(支持的可用区数, 4)/4。之后在控制台改。
@@ -57,7 +58,7 @@ if [ "$APPLY" -eq 1 ]; then
   set_json=$(jq -nc --arg role "arn:aws:iam::$A:role/gpu-hunter-console-control" --arg a "$A" --argjson fams "$(families_json)" \
     --argjson tags "$EXTRA_TAGS_JSON" --argjson topics "$(allowed_topics_json)" --argjson merged "$merged" \
     '{control_role_arn:$role, account:$a, allowed_families:$fams, extra_tags:$tags, allowed_topics:$topics} + $merged')
-  keep_json=$(jq -nc --arg topic "$TOPIC_ARN" '{max_launch_calls_per_tick:16, notify:{topic_arn:$topic}}')
+  keep_json=$(jq -nc --arg topic "$TOPIC_ARN" '{notify:{topic_arn:$topic}}')
   put_fields SETTINGS GLOBAL "$set_json" "$keep_json"
   did "全局设置"
 else plan "写入全局设置（账号、control role、放行的机型和通知主题、附加标签、控制台默认值、堡垒机 ${BASTION_HOST:-未配置}）"; fi

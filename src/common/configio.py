@@ -20,15 +20,18 @@ TOPIC = re.compile(r"^arn:aws:sns:[a-z0-9-]+:\d{12}:[A-Za-z0-9_-]{1,256}$")
 HOST = re.compile(r"^[A-Za-z0-9.\-]{1,253}$")
 USER = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 TAG_KEY = re.compile(r"^[\w .:/=+\-@]{1,128}$")
-SETTING_RANGES = {"interval_seconds": (5, 600), "max_count_per_type": (1, 64), "max_launch_calls_per_tick": (4, 40),
-                  "default_expire_hours": (0, 24 * 30)}
-DEFAULTS = {"interval_seconds": 30, "max_count_per_type": 8, "max_launch_calls_per_tick": 16,
-            "default_expire_hours": 0}
+SETTING_RANGES = {"interval_seconds": (1, 600), "max_count_per_type": (1, 64), "launch_calls_per_minute": (6, 120),
+                  "worker_run_minutes": (1, 14), "overflow_confirm_minutes": (1, 60), "default_expire_hours": (0, 24 * 30)}
+DEFAULTS = {"interval_seconds": 1, "max_count_per_type": 8, "launch_calls_per_minute": 60, "worker_run_minutes": 10,
+            "overflow_confirm_minutes": 5, "default_expire_hours": 0}
+RETIRED = {"max_launch_calls_per_tick"}  # 旧版本导出的文件里有，导入时忽略
 README = {
     "说明": "只需保留要改的部分。没写的项不变，删掉某一项不会删除它。还没部署的区域会跳过。改完在控制台“设置 → 导入和导出配置”里先看差异再应用。",
-    "settings.interval_seconds": "区域循环的默认间隔，5 到 600 秒",
+    "settings.interval_seconds": "同一机型两次请求的最短间隔，1 到 600 秒",
     "settings.max_count_per_type": "单个任务每种机型最多台数，1 到 64",
-    "settings.max_launch_calls_per_tick": "每个区域每轮最多启动请求次数，4 到 40",
+    "settings.launch_calls_per_minute": "每个区域每分钟最多发起的启动请求数，6 到 120（EC2 上限是每秒 2 次）",
+    "settings.worker_run_minutes": "实例申请函数单次最长运行时间（分钟），1 到 14；没有待办时提前结束",
+    "settings.overflow_confirm_minutes": "超出需求的实例等待确认的时间（分钟），超时自动释放，1 到 60",
     "settings.default_expire_hours": "新任务默认有效期（小时），0 表示不过期",
     "settings.bastion": "堡垒机地址和用户，用于生成可复制的登录命令",
     "settings.notify.topic_arn": "要发布到的 SNS 标准主题 ARN，空字符串表示不发",
@@ -39,7 +42,7 @@ README = {
     "instance_types.<机型>.enabled": "false 时不再申请这个机型。写一个目录里没有的机型，应用时会自动查询并添加",
     "instance_types.<机型>.ami": "覆盖启动模板里的镜像：ami-xxx 或 resolve:ssm:/aws/service/...；空字符串表示用模板的",
     "regions.<区域>.enabled": "false 时不在这个区域申请",
-    "regions.<区域>.weights.<机型>": "优先级权重 0 到 1",
+    "regions.<区域>.weights.<机型>": "权重 0 到 1，超额实例按权重从低到高释放",
     "regions.<区域>.template_version": "用启动模板的哪个版本：$Default、$Latest 或版本号",
     "regions.<区域>.key_name": "启动实例使用的密钥对名称",
     "regions.<区域>.tags": "该区域开通的实例附加的标签",
@@ -130,7 +133,7 @@ def validate(data, known_types, deployed_regions):
     if data.get("format") != FORMAT or data.get("version") != 1:
         check.fail("format", f"不是本平台导出的配置（format={FORMAT}, version=1）")
     settings = data.get("settings", {})
-    if check.keys("settings", settings, set(SETTING_RANGES) | {"bastion", "notify", "idle"}):
+    if check.keys("settings", settings, set(SETTING_RANGES) | {"bastion", "notify", "idle"} | RETIRED):
         for name, (low, high) in SETTING_RANGES.items():
             if name in settings:
                 check.number(f"settings.{name}", settings[name], low, high)
@@ -210,7 +213,8 @@ def diff(data):
 
     current = export()
     for name, value in (data.get("settings") or {}).items():
-        compare(f"settings.{name}", current["settings"].get(name), value)
+        if name not in RETIRED:
+            compare(f"settings.{name}", current["settings"].get(name), value)
     for name, spec in (data.get("instance_types") or {}).items():
         old = current["instance_types"].get(name)
         if old is None:

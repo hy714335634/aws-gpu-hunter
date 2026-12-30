@@ -72,7 +72,7 @@ class ApiTest(unittest.TestCase):
         self.call("POST", f"requests/{rid}/pause")
         self.assertEqual(store.get_request(rid)["gsi1pk"], "REQ")
         self.call("POST", f"requests/{rid}/resume")
-        store.claim(rid, "us-east-1", E, 2, "t")
+        store.claim_launched(store.claim(rid, "us-east-1", E, 2, "t"), ["i-0aaaaaaaaaaaaaaa1", "i-0aaaaaaaaaaaaaaa2"])
         self.call("PATCH", f"requests/{rid}", {"need": {E: 1}}, expect=409)  # 启动中的不能减
         updated = self.call("PATCH", f"requests/{rid}", {"need": {E: 3, G: 1}, "priority": 1})
         self.assertEqual((updated["request"]["need"], updated["request"]["remaining"]), ({E: 3, G: 1}, {E: 1, G: 1}))
@@ -105,6 +105,35 @@ class ApiTest(unittest.TestCase):
                                    "price_hour": store.num(33.14), "owner": "alice", "request_id": ""}))
         api.invalidate()
         return iid
+
+    def surplus(self, rid, iid, region="us-east-1"):
+        """任务需要 1 台却已开出 2 台里被列为超额的那台。"""
+        self.node(iid, region)
+        store.update_node(iid, {"request_id": rid, "overflow": {"state": "pending", "deadline": store.now() + 300,
+                                                                  "reason": "超出需求"}})
+        store.update(store.req_pk(rid), "META", {"held": {E: 2}, "remaining": {E: -1}})
+        api.invalidate()
+        return iid
+
+    def test_surplus_nodes_can_be_confirmed_or_released(self):
+        rid = self.submit(items={E: 1})["request_id"]
+        kept = self.surplus(rid, "i-0aaaaaaaaaaaaaaa1")
+        problems = self.call("GET", "overview")["problems"]
+        self.assertTrue(any("超出需求" in p["text"] and p["href"] == "#/nodes/extra" for p in problems), problems)
+        self.assertEqual(self.call("GET", f"requests/{rid}")["request"]["extra"], {E: 1})
+        out = self.call("POST", "nodes/confirm", {"ids": [kept]})
+        self.assertEqual((out["confirmed"], store.get_node(kept)["overflow"]["by"]), ([kept], "tester"))
+        self.assertEqual(self.call("POST", "nodes/confirm", {"ids": [kept]})["skipped"], [kept])
+        dropped = self.surplus(rid, "i-0aaaaaaaaaaaaaaa2", "us-west-2")
+        self.call("POST", "nodes/release", {"ids": [dropped], "confirm": 1})
+        self.assertEqual(store.get_node(dropped)["overflow"]["state"], "released")
+        self.assertEqual((store.get_request(rid)["held"][E], store.get_request(rid)["remaining"][E]), (1, 0))
+
+    def test_reserving_a_surplus_node_keeps_it(self):
+        rid = self.submit(items={E: 1})["request_id"]
+        iid = self.surplus(rid, "i-0aaaaaaaaaaaaaaa1")
+        self.assertEqual(self.call("POST", "nodes/reserve", {"ids": [iid], "days": 0})["queued"], [iid])
+        self.assertEqual(store.get_node(iid)["overflow"]["state"], "kept")
 
     def test_nodes_release_needs_confirmation(self):
         iid = self.node()
@@ -258,7 +287,7 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(set(listed), set(configio.REGIONS))
 
     def test_import_rejects_bad_values_and_unknown_fields(self):
-        bad = {"format": configio.FORMAT, "version": 1, "settings": {"interval_seconds": 1, "colour": "red"},
+        bad = {"format": configio.FORMAT, "version": 1, "settings": {"interval_seconds": 0, "colour": "red"},
                "regions": {"mars-1": {}, "us-east-1": {"weights": {E: 3}}}, "instance_types": {"m5.large": {}}}
         out = self.call("POST", "import", {"config": bad})
         self.assertFalse(out["valid"])

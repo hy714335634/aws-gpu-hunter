@@ -193,7 +193,10 @@ load_options() {
   EXTRA_TAGS="${EXTRA_TAGS:-}"
   parse_tags
   # 控制台默认值（首次部署写入，之后只有这里改了值才覆盖控制台里的设置）
-  POLL_INTERVAL_SECONDS="${POLL_INTERVAL_SECONDS:-30}"; int_range POLL_INTERVAL_SECONDS "$POLL_INTERVAL_SECONDS" 5 600
+  POLL_INTERVAL_SECONDS="${POLL_INTERVAL_SECONDS:-1}"; int_range POLL_INTERVAL_SECONDS "$POLL_INTERVAL_SECONDS" 1 600
+  LAUNCH_CALLS_PER_MINUTE="${LAUNCH_CALLS_PER_MINUTE:-60}"; int_range LAUNCH_CALLS_PER_MINUTE "$LAUNCH_CALLS_PER_MINUTE" 6 120
+  WORKER_RUN_MINUTES="${WORKER_RUN_MINUTES:-10}"; int_range WORKER_RUN_MINUTES "$WORKER_RUN_MINUTES" 1 14
+  OVERFLOW_CONFIRM_MINUTES="${OVERFLOW_CONFIRM_MINUTES:-5}"; int_range OVERFLOW_CONFIRM_MINUTES "$OVERFLOW_CONFIRM_MINUTES" 1 60
   MAX_COUNT_PER_TYPE="${MAX_COUNT_PER_TYPE:-8}"; int_range MAX_COUNT_PER_TYPE "$MAX_COUNT_PER_TYPE" 1 64
   DEFAULT_EXPIRE_HOURS="${DEFAULT_EXPIRE_HOURS:-0}"; int_range DEFAULT_EXPIRE_HOURS "$DEFAULT_EXPIRE_HOURS" 0 720
   IDLE_DETECTION=$(yes_no IDLE_DETECTION "${IDLE_DETECTION:-}" yes)
@@ -228,23 +231,31 @@ parse_tags() { # EXTRA_TAGS="team=ai,cost-center=1234" → EXTRA_TAGS_JSON
 # applied_config 记下上次部署时配置里的值：和它一样说明配置没改，保留控制台里现在的值
 console_defaults_json() {
   jq -nc --arg interval "$POLL_INTERVAL_SECONDS" --arg count "$MAX_COUNT_PER_TYPE" --arg expire "$DEFAULT_EXPIRE_HOURS" \
+    --arg rate "$LAUNCH_CALLS_PER_MINUTE" --arg run "$WORKER_RUN_MINUTES" --arg confirm "$OVERFLOW_CONFIRM_MINUTES" \
     --arg idle "$IDLE_DETECTION" --arg threshold "$IDLE_THRESHOLD_PERCENT" --arg minutes "$IDLE_MINUTES" \
     --arg host "$BASTION_HOST" --arg user "$BASTION_USER" '
     {"interval_seconds":($interval|tonumber), "max_count_per_type":($count|tonumber), "default_expire_hours":($expire|tonumber),
+     "launch_calls_per_minute":($rate|tonumber), "worker_run_minutes":($run|tonumber), "overflow_confirm_minutes":($confirm|tonumber),
      "idle.enabled":($idle == "yes"), "idle.threshold":($threshold|tonumber), "idle.minutes":($minutes|tonumber)}
     + (if $host == "" then {} else {"bastion.host":$host, "bastion.user":$user} end)'
 }
 merge_console_defaults() { # 当前设置（普通 JSON） console_defaults_json 的输出 → 要写入的字段
   jq -nc --argjson current "$1" --argjson wanted "$2" '
-    {"interval_seconds":30, "max_count_per_type":8, "default_expire_hours":0,
-     "idle.enabled":true, "idle.threshold":5, "idle.minutes":60} as $builtin
+    {"interval_seconds":1, "max_count_per_type":8, "default_expire_hours":0, "launch_calls_per_minute":60,
+     "worker_run_minutes":10, "overflow_confirm_minutes":5, "idle.enabled":true, "idle.threshold":5, "idle.minutes":60} as $builtin
+    | {"interval_seconds":30} as $former   # 以前版本的默认值
     | ($current.applied_config // {}) as $applied
     | reduce ($wanted | to_entries[]) as $w ($current;
         ($w.key | split(".")) as $path
         | getpath($path) as $have
-        | (if ($applied | has($w.key)) then $applied[$w.key] else $builtin[$w.key] end) as $last
-        | if $have != null and ($last == null or $w.value == $last) then . else setpath($path; $w.value) end)
-    | {interval_seconds, max_count_per_type, default_expire_hours, idle, bastion}
+        | (if ($applied | has($w.key)) then $applied[$w.key] else ($former[$w.key] // $builtin[$w.key]) end) as $last
+        | if $have == null then setpath($path; $w.value)
+          elif $former[$w.key] != null and $last == $former[$w.key] and $w.value == $builtin[$w.key]
+          then (if $have == $former[$w.key] then setpath($path; $w.value) else . end)   # 配置没动，只是默认值变了
+          elif $last == null or $w.value == $last then .
+          else setpath($path; $w.value) end)
+    | {interval_seconds, max_count_per_type, default_expire_hours, launch_calls_per_minute, worker_run_minutes,
+       overflow_confirm_minutes, idle, bastion}
     | with_entries(select(.value != null))
     | . + {applied_config: ($applied + $wanted)}'
 }

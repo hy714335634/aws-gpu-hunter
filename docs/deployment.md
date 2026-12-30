@@ -102,7 +102,7 @@ NAT traffic is blocked; the script warns but does not change account settings.
 |---|---|---|
 | `gpu-hunter-worker-role` | Launcher Lambda | Start the allowed instance types in this project's private subnets, security groups and launch templates, from Amazon AMIs or yours tagged `app=gpu-hunter`; no public IP, no IMDSv1; no writes to settings, catalog or audit log |
 | `gpu-hunter-controller-role` | Controller Lambda | The state table and its stream, assume `gpu-hunter-control`, publish to allowed topics, read the webhook URL |
-| `gpu-hunter-control` | Controller, for EC2 work | Describe calls, create, bind and cancel reservations, read probe output, start the Region loops |
+| `gpu-hunter-control` | Controller, for EC2 work | Describe calls, create, bind and cancel reservations, read probe output, start the Region loops, terminate this project's instances (unconfirmed surplus) |
 | `gpu-hunter-console-role` | Console on EC2 (instance role) | The state table, assume `gpu-hunter-console-control`, list topics, read the console token |
 | `gpu-hunter-operator-role` | People in `CONSOLE_OPERATOR_ARNS`, running the console locally | As above, without the token |
 | `gpu-hunter-console-control` | Console, for EC2 work | Describe calls, launch template versions, release this project's instances, EC2 vCPU quota requests |
@@ -153,8 +153,11 @@ aws ssm put-parameter --region <CONTROL_REGION> --name /gpu-hunter/webhook-url -
 
 ## Operating notes
 
-- Instances are never terminated automatically. Release them on the console's instances page. Avoid stopping them: they
-  may not start again when capacity is scarce.
+- Regions request in parallel. When more than one succeeds at the same moment, a request can get more instances than it
+  asked for. The surplus (lowest Region weight first) is marked in the console and reported by email; click 确认保留 (keep)
+  within `OVERFLOW_CONFIRM_MINUTES` (5) or it is terminated, including its data.
+- Apart from unconfirmed surplus, instances are never terminated automatically. Release them on the console's instances
+  page. Avoid stopping them: they may not start again when capacity is scarce.
 - Capacity Reservations are billed until cancelled or expired. Creating one needs quota for one more instance while the
   running instance is not yet counted in it. Releasing an instance cancels its reservation by default.
 - In Regions listed in `OPEN_RESERVATION_REGIONS` (eu-north-1), reservations use open matching: other instances of the same
@@ -168,6 +171,10 @@ Pull the latest code and run `./deploy/deploy.sh --apply` again (restart `run-lo
 created once; manage later versions in the console. Console defaults such as `IDLE_MINUTES` and the bastion address are
 written at the first deploy; a later deploy overwrites a setting changed in the console only if its value in `config.env`
 changed.
+
+From a version that requested every 30 seconds: the launcher now runs continuously while there is demand (worker timeout
+15 minutes). `POLL_INTERVAL_SECONDS` defaults to 1; a console interval still at the old default moves to 1. The controller
+role gains permission to terminate unconfirmed surplus instances.
 
 When upgrading a deployment made before the narrower IAM policies:
 

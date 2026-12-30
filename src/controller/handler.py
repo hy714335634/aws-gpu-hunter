@@ -3,7 +3,7 @@
 触发方式：
   表的变更流      KICK 指令（立即调度、测试通知、推进容量预留）、新节点、任务满足、需要处理的事件
   每分钟定时任务  过期任务、补启动区域循环（自愈）、推进容量预留、核对节点和预留状态、GPU 闲置检测、
-                  配额快照、长时间运行提醒、每日汇总
+                  超额实例超时释放、配额快照、长时间运行提醒、每日汇总
   直接调用        {"action": "discover", "types": [...]}，05-seed.sh 用它初始化机型目录
 
 环境变量: CONTROL_ROLE_ARN（操作 EC2 和 Step Functions 的角色），TABLE_NAME，WEBHOOK_PARAM（可选）。
@@ -24,6 +24,7 @@ import awsx
 import catalog as catalogs
 import fleet
 import idle
+import overflow
 import reservations
 import store
 from configio import NOTIFY_EVENTS
@@ -89,7 +90,7 @@ def on_stream(records):
     if nodes:
         messages.insert(0, acquired_message(nodes))
     for topic, subject, text in messages:
-        notify(topic, subject, text)
+        notify(topic, subject, text, force=topic == "overflow")  # 超额实例会被自动释放，通知总要发
     return {"sent": len(messages), "kicked": kicked}
 
 
@@ -106,12 +107,44 @@ def node_lines(node, bastion):
 
 
 def acquired_message(nodes):
+    """新开通节点的通知。超出需求的单独标出，提醒在确认时间内确认保留。"""
+    marked = []
+    for rid in sorted({n.get("request_id") for n in nodes if n.get("request_id")}):
+        marked += overflow.evaluate(rid, extra_ids=[n["instance_id"] for n in nodes if n.get("request_id") == rid])
+    current = {n["instance_id"]: store.get_node(n["instance_id"]) or n for n in nodes}
+    # 之前已通知过、这次因为更高权重区域的实例开出而改列为超额的
+    earlier = [n for n in marked if n["instance_id"] not in current]
     bastion = store.settings().get("bastion") or {}
-    head = f"已开通 {len(nodes)} 台 GPU 实例" if len(nodes) > 1 else "已开通 1 台实例"
-    owners = "、".join(sorted({n.get("owner", "") for n in nodes if n.get("owner")}))
-    body = "\n".join(node_lines(n, bastion) for n in sorted(nodes, key=lambda n: (n["region"], n["instance_id"])))
-    return ("acquired", f"[gpu-hunter] acquired {len(nodes)} instance(s)",
-            f"{head}（申请人 {owners}）\n\n{body}\n\n使用完毕后请在控制台释放。请勿“停止”实例，停止后可能无法再次启动。")
+    listed = sorted(current.values(), key=lambda n: (overflow.state(n) == "pending", n["region"], n["instance_id"]))
+    extra = [n for n in listed if overflow.state(n) == "pending"] + earlier
+    head = f"已开通 {len(listed)} 台 GPU 实例" if len(listed) > 1 else "已开通 1 台实例"
+    owners = "、".join(sorted({n.get("owner", "") for n in listed if n.get("owner")}))
+    body = "\n".join(extra_lines(n, bastion) if overflow.state(n) == "pending" else node_lines(n, bastion)
+                     for n in listed)
+    if earlier:
+        body += "\n\n先前开通、现在列为超额：\n" + "\n".join(extra_lines(n, bastion) for n in earlier)
+    tail = "使用完毕后请在控制台释放。请勿“停止”实例，停止后可能无法再次启动。"
+    if not extra:
+        return ("acquired", f"[gpu-hunter] acquired {len(listed)} instance(s)",
+                f"{head}（申请人 {owners}）\n\n{body}\n\n{tail}")
+    minutes = overflow.window() // 60
+    warning = (f"超出需求 {len(extra)} 台。要保留请在 {minutes} 分钟内到控制台“节点”页点“确认保留”，"
+               "否则平台自动释放（终止实例，数据删除）。")
+    return ("overflow", f"[gpu-hunter] {len(extra)} extra instance(s): confirm within {minutes} min",
+            f"{head}（申请人 {owners}）。{warning}\n\n{body}\n\n{tail}")
+
+
+def extra_lines(node, bastion):
+    deadline = time.strftime("%H:%M UTC", time.gmtime(int(node["overflow"]["deadline"])))
+    return (f"【超额·待确认，{deadline} 前不确认将自动释放】\n{node_lines(node, bastion)}\n"
+            f"  原因：{node['overflow'].get('reason', '')}")
+
+
+def released_message(nodes):
+    body = "\n".join(f"- {n['instance_type']}  {n['region']}（{n.get('az', '')}）  {n['instance_id']}\n"
+                     f"  原因：{(n.get('overflow') or {}).get('reason', '')}" for n in nodes)
+    return ("overflow", f"[gpu-hunter] released {len(nodes)} extra instance(s)",
+            f"以下超出需求的实例超过确认时间，已自动释放（终止）：\n\n{body}")
 
 
 def satisfied_message(meta):
@@ -207,9 +240,9 @@ def demand_regions(requests, catalog, configs, now):
             continue
         allowed = request.get("regions") or ["*"]
         cap = request.get("max_price")
-        for itype, need in request["need"].items():
+        for itype in request["need"]:
             item = catalog.get(itype)
-            if not item or not item.get("enabled", True) or request["held"].get(itype, 0) >= need:
+            if not item or not item.get("enabled", True) or int(request["remaining"].get(itype, 0)) <= 0:
                 continue
             for name in item.get("offered") or {}:
                 price = (item.get("prices") or {}).get(name)
@@ -266,6 +299,7 @@ def watchdog(now=None):
     minute = now // 60
     store.update("SETTINGS", "GLOBAL", {"watchdog_at": now})  # 控制台据此显示控制器是否在运转
     result = {"expired": expire(now), "started": dispatch(now=now)}
+    result["overflow"] = sweep_overflow(now)
     if minute % RECONCILE_EVERY_MINUTES == 0:
         result["reconciled"] = fleet.reconcile(now)
     else:  # 有节点在启动、停止或释放中时，每分钟跟进
@@ -280,6 +314,19 @@ def watchdog(now=None):
     result["longrun"] = longrun(now)
     result["digest"] = digest(now)
     return result
+
+
+# ---------------------------------------------------------------- 超额实例
+def sweep_overflow(now):
+    marked, released = overflow.sweep(now)
+    if marked:  # 正常情况下由变更流划分并通知，这里只在变更流漏掉时补发
+        bastion = store.settings().get("bastion") or {}
+        notify("overflow", f"[gpu-hunter] {len(marked)} extra instance(s): confirm within {overflow.window() // 60} min",
+               "以下实例超出需求，请在控制台确认保留，否则到时自动释放：\n\n" +
+               "\n".join(extra_lines(n, bastion) for n in marked), force=True)
+    if released:
+        notify(*released_message(released), force=True)
+    return [n["instance_id"] for n in released]
 
 
 # ---------------------------------------------------------------- 容量预留和 GPU 闲置

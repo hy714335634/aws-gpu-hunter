@@ -25,6 +25,7 @@ from moto import mock_aws
 import api
 import awsx
 import idle
+import overflow
 import reservations
 import server
 import store
@@ -63,7 +64,7 @@ class Sim:
                     inst["State"] = {"Name": "running"}
 
     def seed(self, empty):
-        fakes.seed(regions=REGIONS, types=(E, G), digest_hour=None)
+        fakes.seed(regions=REGIONS, types=(E, G), digest_hour=None, interval_seconds=10)
         store.update("REGION#eu-south-2", "CONFIG", {"quotas": {"L-DB2E81BA": 0}})
         import boto3
         sns = boto3.client("sns", region_name="us-east-1")
@@ -82,7 +83,29 @@ class Sim:
         self.demo_nodes()
         fakes.request("r1229010203-demo01", need={E: 4, G: 2}, priority=2, created=store.iso_ms(), title="LLM eval cluster", owner="alice")
         fakes.request("r1229010415-demo02", need={E: 2}, priority=3, created=store.iso_ms(), title="Batch inference", owner="bob")
+        self.demo_surplus()
         self.controller.dispatch(force=True)
+
+    def demo_surplus(self):
+        """只差 1 台的任务，两个区域几乎同时开出：权重低的那台待确认，到时自动释放。"""
+        rid = "r1229010530-demo03"
+        fakes.request(rid, need={E: 1}, created=store.iso_ms(), title="Urgent debugging", owner="carol")
+        for region in ("us-west-2", "eu-north-1"):
+            ec2 = self.aws.region(region)
+            iid = ec2._create({"InstanceType": E, "SubnetId": f"subnet-{region}-1",
+                               "TagSpecifications": [{"Tags": [{"Key": "app", "Value": "gpu-hunter"}]}]})
+            ec2.instances[iid]["State"] = {"Name": "running"}
+            ec2.console[iid] = self.probe_lines(store.now(), "busy", 7)
+            store.put(store.node_item({
+                "instance_id": iid, "instance_type": E, "region": region,
+                "az": ec2.instances[iid]["Placement"]["AvailabilityZone"], "private_ip": ec2.instances[iid]["PrivateIpAddress"],
+                "public_ip": "", "subnet_id": f"subnet-{region}-1", "vpc_id": "", "key_name": "gpu-hunter",
+                "image_id": "ami-0fake0fake0fake00", "ssh_user": "ubuntu", "request_id": rid, "owner": "carol",
+                "assignee": "", "note": "", "state": "running", "launched_at": store.iso(), "registered_at": store.now(),
+                "region_weight": store.region(region)["weights"][E], "price_hour": store.num(OFFERS[E][region][1]), "tags": {}}))
+        store.update(store.req_pk(rid), "META", {"held": {E: 2}, "remaining": {E: -1}, "status": "satisfied",
+                                                  "gsi1pk": "REQ"})
+        overflow.evaluate(rid)
 
     def demo_nodes(self):
         """几台早先已开通的实例：探针和容量预留的各种状态。"""
@@ -142,8 +165,8 @@ class Sim:
     def tick(self, region, event):
         self.worker.clear_cache()
         ec2 = self.aws.region(region)
-        pacer = self.worker.Pacer(16, sleep=lambda s: None)
-        out = self.worker.Tick(region, event, ec2, ec2, pacer=pacer).run()
+        pacer = self.worker.Pacer(120, sleep=lambda s: None)
+        out = self.worker.Tick(region, event, ec2, ec2, pacer=pacer, run_seconds=0).run()
         if not out["done"]:
             wait = out["waitSeconds"] * self.speed
             self.schedule(max(0.4, wait), region, {"lease": out["lease"], "count": out["count"]})

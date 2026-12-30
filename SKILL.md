@@ -43,6 +43,7 @@ Ask for all of them in one message, show the defaults, and accept "use the defau
 | Bastion source IPs or CIDRs for SSH | `BASTION_CIDR` | empty: no SSH rule yet |
 | Internet egress through a NAT gateway per Region | `NAT_GATEWAY` | `no` (billed when `yes`) |
 | Notification email addresses | `NOTIFY_EMAILS` | none |
+| Minutes to confirm surplus instances before they are terminated | `OVERFLOW_CONFIRM_MINUTES` | `5` |
 | Where the console runs | `CONSOLE_INSTANCE_ID` | empty: locally with `run-local.sh` |
 | Root volume size (GiB) | `ROOT_VOLUME_GB` | `300` |
 | IAM role or user that will run the console locally | `CONSOLE_OPERATOR_ARNS` | the caller's role ARN, if they use the local console |
@@ -113,6 +114,8 @@ All Regions take about 8 to 16 minutes. The script is safe to rerun. Regions tha
 - Notification email addresses must confirm the SNS subscription.
 
 No capacity is requested until someone submits a task in the console. A task launches real instances at On-Demand prices.
+Regions request in parallel, so a task can briefly get more instances than it asked for; unconfirmed surplus is terminated
+automatically after `OVERFLOW_CONFIRM_MINUTES`. Tell the user this before they submit tasks.
 
 ## Update
 

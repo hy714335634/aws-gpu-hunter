@@ -435,7 +435,7 @@ def type_item(itype):
 
 def settings_item(**extra):
     item = {"pk": "SETTINGS", "sk": "GLOBAL", "interval_seconds": 30, "max_count_per_type": 8,
-            "max_launch_calls_per_tick": 16, "account": "111111111111",
+            "account": "111111111111",
             "control_role_arn": ROLE, "bastion": {"host": "10.0.0.10", "user": "ec2-user"}, "watchdog_at": store.now()}
     item.update(extra)
     return item

@@ -179,7 +179,7 @@ put_role gpu-hunter-sfn-role "$(trust states.amazonaws.com "$A")" "$(cat <<EOF
 EOF
 )"
 
-# 操作 EC2 的角色分两个：控制器用的能启动区域轮询、建和取消容量预留；控制台用的能改启动模板、释放实例、申请配额
+# 操作 EC2 的角色分两个：控制器用的能启动区域轮询、建和取消容量预留、释放超时未确认的超额实例；控制台用的能改启动模板、释放实例、申请配额
 OURS="\"Condition\":{\"StringEquals\":{\"aws:ResourceTag/app\":\"$APP\"}}"
 DESCRIBE='"ec2:DescribeInstances","ec2:DescribeInstanceTypes","ec2:DescribeInstanceTypeOfferings","ec2:DescribeAvailabilityZones","ec2:GetSpotPlacementScores","pricing:GetProducts","servicequotas:GetServiceQuota"'
 CONTROL_POLICY=$(cat <<EOF
@@ -187,6 +187,7 @@ CONTROL_POLICY=$(cat <<EOF
   {"Sid":"Loops","Effect":"Allow","Action":"states:StartExecution","Resource":"arn:aws:states:*:$A:stateMachine:gpu-hunter-loop"},
   {"Sid":"Read","Effect":"Allow","Action":[$DESCRIBE,"ec2:DescribeCapacityReservations"],"Resource":"*"},
   {"Sid":"ProbeOutput","Effect":"Allow","Action":"ec2:GetConsoleOutput","Resource":"arn:aws:ec2:*:$A:instance/*",$OURS},
+  {"Sid":"ReleaseSurplusInstances","Effect":"Allow","Action":"ec2:TerminateInstances","Resource":"arn:aws:ec2:*:$A:instance/*",$OURS},
   {"Sid":"CreateReservation","Effect":"Allow","Action":"ec2:CreateCapacityReservation","Resource":"arn:aws:ec2:*:$A:capacity-reservation/*",
    "Condition":{"StringEquals":{"aws:RequestTag/app":"$APP"},"StringLikeIfExists":{"ec2:InstanceType":$FAMILIES},
      "NumericLessThanEqualsIfExists":{"ec2:InstanceCount":"1"}}},

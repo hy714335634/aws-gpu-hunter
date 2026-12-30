@@ -4,14 +4,16 @@
   "_readme": {
     "about": "Global capacity acquisition profile for g7e.48xlarge and g7.48xlarge. After deploying, open the console, go to Settings > Import and export configuration, choose this file, review the diff and apply.",
     "regions": "All 33 supported Regions are enabled. Requests are only sent to Regions that offer these instance types. Regions that are not deployed in your account are skipped; import again after deploying them.",
-    "weights": "0 to 1, display only; they do not affect scheduling. Computed on 2026-12-29 from Spot placement scores and Availability Zone counts. Remove the weights to keep the values computed at deploy time.",
+    "weights": "0 to 1. Used only when surplus instances must be released: higher weight is kept. Computed on 2026-12-29 from Spot placement scores and Availability Zone counts. Remove the weights to keep the values computed at deploy time.",
     "not_included": "Bastion address, SNS topic, key pair and launch template version are set by the deployment scripts and left unchanged.",
     "quota": "Each 48xlarge uses 192 vCPUs of the Running On-Demand G and VT instances quota, which is per Region."
   },
   "settings": {
-    "interval_seconds": 30,
+    "interval_seconds": 1,
     "max_count_per_type": 8,
-    "max_launch_calls_per_tick": 16,
+    "launch_calls_per_minute": 60,
+    "worker_run_minutes": 10,
+    "overflow_confirm_minutes": 5,
     "default_expire_hours": 0,
     "idle": {"enabled": true, "threshold": 5, "minutes": 60},
     "notify": {"events": ["acquired", "satisfied", "problem", "node", "longrun", "digest", "idle", "reservation"], "digest_hour": null, "longrun_hours": 0}

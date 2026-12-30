@@ -125,6 +125,7 @@ th button.sort[aria-sort]{color:var(--ink)}
 .mono{font-family:var(--mono);font-size:12.5px}
 .sub{display:block;font-size:12px;color:var(--ink3);line-height:1.45}
 .copyable{display:inline-flex;align-items:center;gap:2px}
+.sub.extra{display:flex;gap:6px;align-items:center;margin-top:3px}
 
 .chip{display:inline-flex;align-items:center;gap:5px;border-radius:20px;padding:0 9px;font-size:12px;line-height:20px;background:var(--idle-tint);color:var(--ink2);white-space:nowrap}
 .chip.run{background:var(--a-tint);color:#1c3cb8}
