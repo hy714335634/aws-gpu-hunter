@@ -22,6 +22,21 @@ CONFIG_FILE="{config}"
 load_config
 printf '%s|%s|%s|%s|%s' "$NAT_GATEWAY" "$ALLOWED_FAMILIES" "$(bastion_cidrs | tr '\n' ' ')" "$BASTION_PORTS" "$EXTRA_TAGS_JSON"
 '''
+# 打印读完配置后的每个参数
+DUMP = r'''
+. "{lib}"
+CONFIG_FILE="{config}"
+load_config
+for name in {names}; do eval "value=\${{$name-__unset__}}"; printf '%s=%s\n' "$name" "$value"; done
+'''
+MERGE = r'''
+. "{lib}"
+CONFIG_FILE="{config}"
+load_config
+merge_console_defaults '{current}' "$(console_defaults_json)"
+'''
+EXAMPLE = (ROOT / "deploy" / "config.env.example").read_text(encoding="utf-8")
+PARAMETERS = re.findall(r"^([A-Z_]+)=", EXAMPLE, re.M)
 # 假的 aws 命令：角色和实例配置文件都当作不存在，记下写入的权限策略
 AWS_STUB = r'''#!/bin/bash
 case "$1 $2" in
@@ -75,13 +90,21 @@ class DeployConfigTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("jq"), "needs jq")
     def test_rejects_bad_options(self):
         for extra in ("NAT_GATEWAY=maybe", 'EXTRA_TAGS="app=x"', 'EXTRA_TAGS="aws:x=1"', "EXTRA_TAGS=novalue",
-                      "BASTION_CIDR=0.0.0.0/0", "BASTION_PORTS=70000", "ROOT_VOLUME_TYPE=io2", "VPC_CIDR=10.0.0.0/18",
+                      "BASTION_CIDR=0.0.0.0/0", "BASTION_PORTS=70000", "PARALLEL=0", "CONSOLE_PORT=70000", "VPC_CIDR=10.0.0.0/18",
                       "VPC_CIDR=172.31.0.0/18", "LOG_RETENTION_DAYS=45", "IDLE_MINUTES=1", "EBS_KMS_KEY_ALIAS=alias/aws/ebs",
                       "INSTANCE_PROFILE_ROLE=arn:aws:iam::222222222222:role/x", "NOTIFY_TOPIC_ARNS=my-topic",
-                      "PERMISSIONS_BOUNDARY=arn:aws:iam::333333333333:policy/x", "USER_DATA_FILE=/no/such/file"):
+                      "PERMISSIONS_BOUNDARY=arn:aws:iam::333333333333:policy/x"):
             out = self.load(extra + "\n", template=OPTIONS)
             self.assertNotEqual(out.returncode, 0, extra)
             self.assertIn("错误", out.stderr, extra)
+
+    @unittest.skipUnless(shutil.which("jq"), "needs jq")
+    def test_missing_files_stop_the_deploy_but_not_the_teardown(self):
+        for extra in ("USER_DATA_FILE=/no/such/file", "PUBLIC_KEY_FILE=/no/such/key.pub"):
+            self.assertEqual(self.load(extra + "\n", template=OPTIONS).returncode, 0, extra)
+            out = self.load(extra + "\n", template=OPTIONS + "\ncheck_files")
+            self.assertNotEqual(out.returncode, 0, extra)
+            self.assertIn("找不到", out.stderr, extra)
 
     def test_rejects_bad_ranges_and_regions(self):
         for extra in ("VPC_CIDR=10.200.32.0/18\n", "VPC_CIDR=10.0.0.0/16\n", "VPC_CIDR=8.8.0.0/18\n",
@@ -89,6 +112,81 @@ class DeployConfigTest(unittest.TestCase):
             out = self.load(extra)
             self.assertNotEqual(out.returncode, 0, extra)
             self.assertIn("错误", out.stderr, extra)
+
+
+@unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "needs bash and jq")
+class DefaultsTest(unittest.TestCase):
+    def run_script(self, template, config, home=None, **values):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "config.env"
+            path.write_text(config, encoding="utf-8")
+            script = template.format(lib=ROOT / "deploy" / "lib.sh", config=path, **values)
+            out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30,
+                                 env={"PATH": os.environ["PATH"], "HOME": home or tmp})
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return out.stdout
+
+    def dump(self, config, home=None):
+        out = self.run_script(DUMP, config, home, names=" ".join(PARAMETERS + ["PUBLIC_KEY_AUTO"]))
+        return dict(line.split("=", 1) for line in out.splitlines())
+
+    def test_example_shows_the_real_defaults(self):
+        bare = self.dump("ACCOUNT_ID=222222222222\n")
+        self.assertNotIn("__unset__", bare.values())
+        self.assertEqual(self.dump(EXAMPLE), bare)
+
+    def test_every_parameter_is_explained(self):
+        lines = EXAMPLE.splitlines()
+        bare = [line for number, line in enumerate(lines)
+                if re.match(r"^[A-Z_]+=", line) and not lines[number - 1].startswith("#")]
+        self.assertEqual(bare, [])
+        self.assertEqual(len(PARAMETERS), len(set(PARAMETERS)))
+
+    def test_console_defaults_match_the_console(self):
+        sys.path.insert(0, str(ROOT / "tests"))
+        import fakes  # noqa: F401
+        import configio
+        import idle
+        got = self.dump("ACCOUNT_ID=222222222222\n")
+        self.assertEqual({"interval_seconds": int(got["POLL_INTERVAL_SECONDS"]),
+                          "max_count_per_type": int(got["MAX_COUNT_PER_TYPE"]),
+                          "default_expire_hours": int(got["DEFAULT_EXPIRE_HOURS"])},
+                         {k: configio.DEFAULTS[k] for k in ("interval_seconds", "max_count_per_type", "default_expire_hours")})
+        self.assertEqual((got["IDLE_DETECTION"] == "yes", int(got["IDLE_THRESHOLD_PERCENT"]), int(got["IDLE_MINUTES"])),
+                         (idle.DEFAULTS["enabled"], idle.DEFAULTS["threshold"], idle.DEFAULTS["minutes"]))
+
+    def merge(self, current, extra=""):
+        return json.loads(self.run_script(MERGE, "ACCOUNT_ID=222222222222\n" + extra, current=json.dumps(current)))
+
+    def test_redeploy_keeps_what_was_changed_in_the_console(self):
+        fresh = self.merge({})
+        self.assertEqual((fresh["interval_seconds"], fresh["idle"]), (30, {"enabled": True, "threshold": 5, "minutes": 60}))
+        self.assertNotIn("bastion", fresh)
+        edited = dict(fresh, interval_seconds=45, idle=dict(fresh["idle"], minutes=120))
+        again = self.merge(edited)
+        self.assertEqual((again["interval_seconds"], again["idle"]["minutes"]), (45, 120))
+        changed = self.merge(edited, "POLL_INTERVAL_SECONDS=10\n")
+        self.assertEqual((changed["interval_seconds"], changed["idle"]["minutes"]), (10, 120))
+        # 之后改回默认值也要生效
+        self.assertEqual(self.merge(changed)["interval_seconds"], 30)
+
+    def test_upgrade_keeps_console_values_unless_the_config_says_otherwise(self):
+        old = {"interval_seconds": 45, "max_count_per_type": 8, "bastion": {"host": "jump.example.com", "user": "ec2-user"}}
+        merged = self.merge(old, "MAX_COUNT_PER_TYPE=16\nBASTION_CIDR=10.1.0.5\n")
+        self.assertEqual((merged["interval_seconds"], merged["max_count_per_type"]), (45, 16))
+        self.assertEqual(merged["bastion"]["host"], "jump.example.com")
+        self.assertEqual(self.merge({}, "BASTION_CIDR=10.1.0.5\n")["bastion"], {"host": "10.1.0.5", "user": "ec2-user"})
+
+    def test_public_key_is_found_when_not_configured(self):
+        with tempfile.TemporaryDirectory() as home:
+            ssh = pathlib.Path(home) / ".ssh"
+            ssh.mkdir()
+            for name in ("id_rsa.pub", "id_ed25519.pub"):
+                (ssh / name).write_text("ssh-ed25519 AAAA test\n", encoding="utf-8")
+            found = self.dump("ACCOUNT_ID=222222222222\n", home)
+            self.assertEqual((found["PUBLIC_KEY_FILE"], found["PUBLIC_KEY_AUTO"]), (str(ssh / "id_ed25519.pub"), "1"))
+            given = self.dump('ACCOUNT_ID=222222222222\nPUBLIC_KEY="ssh-ed25519 AAAA mine"\n', home)
+            self.assertEqual((given["PUBLIC_KEY_FILE"], given["PUBLIC_KEY_AUTO"]), ("", ""))
 
 
 @unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "needs bash and jq")

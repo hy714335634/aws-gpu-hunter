@@ -25,8 +25,9 @@ cd aws-gpu-hunter
 cp deploy/config.env.example deploy/config.env
 ```
 
-填写 `ACCOUNT_ID`（当前凭证不属于该账号时脚本直接退出）和 `PUBLIC_KEY`。其他配置项都有默认值，文件里按网络、实例、权限和
-控制台分组说明。值不合法时脚本在做任何变更前退出。`VPC_CIDR` 和 `CONTROL_REGION` 请在首次部署前确定，之后修改需要先拆除。
+填写 `ACCOUNT_ID`（当前凭证不属于该账号时脚本直接退出）。其他配置项在文件中都写有默认值和注释，按网络、实例、权限、通知和
+控制台分组。不填 `PUBLIC_KEY` 时使用 `~/.ssh/id_ed25519.pub` 或 `id_rsa.pub`，已导入的密钥对保持不变；CloudShell 中没有公钥，
+需要填写 `PUBLIC_KEY`。值不合法时脚本在做任何变更前退出。`VPC_CIDR` 和 `CONTROL_REGION` 请在首次部署前确定，之后修改需要先拆除。
 `VPC_CIDR` 不能在 10.0.0.0/16 或 172.31.0.0/16 内，AWS 不允许从这两段给 VPC 追加网段。
 
 CloudShell 无法访问 GitHub 时，在本机执行 `./deploy/bundle.sh`，再通过 **Actions → Upload file** 上传 `gpu-hunter.tar.gz`。
@@ -96,6 +97,18 @@ CloudShell 无法访问 GitHub 时，在本机执行 `./deploy/bundle.sh`，再�
 操作记录只能追加，不能修改或删除。`PERMISSIONS_BOUNDARY` 会设为以上所有角色的权限边界，边界需包含表中权限，否则平台无法工作。设置 `EBS_KMS_KEY_ALIAS` 后，
 实例申请角色另有该别名密钥的使用权限。
 
+### 新增机型
+
+IAM 只放行 `ALLOWED_FAMILIES` 中的机型系列，默认是 `INSTANCE_TYPES` 用到的系列。平台任何组件都不能修改 IAM，所以控制台
+无法自行放宽：
+
+- 已放行系列的其他规格（例如在 `g7e.48xlarge` 之外加 `g7e.24xlarge`）：在控制台“机型与区域”页直接添加。
+- 新系列：把机型加进 `INSTANCE_TYPES`，用管理员凭证执行 `./deploy/01-iam.sh --apply` 和 `./deploy/05-seed.sh --apply`，
+  其余部署保持不变。新系列可能需要单独的 vCPU 配额。
+
+希望以后在控制台直接添加任意 GPU 机型时，部署时提前列出系列，例如 `ALLOWED_FAMILIES="g*.* p*.*"`，实例申请函数即可启动
+这些系列的任何机型。
+
 ## 控制台
 
 **本机：** 部署前把您的 IAM 角色或用户 ARN 写进 `CONSOLE_OPERATOR_ARNS`（管理员也一样），再执行
@@ -129,7 +142,7 @@ aws ssm put-parameter --region <控制面区域> --name /gpu-hunter/webhook-url 
 ## 更新
 
 拉取最新代码后再次执行 `./deploy/deploy.sh --apply`（本机控制台需重启）。启动模板只在首次部署时创建，之后在控制台维护版本。
-`IDLE_MINUTES` 等控制台默认值，`config.env` 中填了就在每次部署时写入，留空则保留控制台里的值。
+`IDLE_MINUTES` 等控制台默认值和堡垒机地址在首次部署时写入；之后只有 `config.env` 中的值改变时，重新部署才覆盖控制台里的设置。
 
 从收紧 IAM 权限之前部署的版本升级时：
 

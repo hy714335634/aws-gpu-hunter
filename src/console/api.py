@@ -802,8 +802,9 @@ def get_catalog(query):
 
 def check_family(itype, families):
     if not any(fnmatch.fnmatchcase(itype, pattern) for pattern in families):
-        raise Bad(f"{itype} 没有被 IAM 放行（当前放行 {' '.join(families)}）。在 deploy/config.env 的 "
-                  f"ALLOWED_FAMILIES 里写全要放行的系列（含它），再运行 ./deploy/deploy.sh --apply")
+        raise Bad(f"{itype} 没有被 IAM 放行（当前放行 {' '.join(families)}）。控制台不能修改 IAM："
+                  f"在 deploy/config.env 的 INSTANCE_TYPES 里加上它，再用您自己的管理员权限运行 "
+                  f"./deploy/01-iam.sh --apply 和 ./deploy/05-seed.sh --apply")
 
 
 def add_types(body, actor):

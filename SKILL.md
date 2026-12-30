@@ -35,7 +35,7 @@ Ask for all of them in one message, show the defaults, and accept "use the defau
 | Setting | `config.env` key | Default |
 |---|---|---|
 | AWS account ID | `ACCOUNT_ID` | none: show the caller identity and ask the user to confirm |
-| SSH public key for the GPU instances | `PUBLIC_KEY` | none: required |
+| SSH public key for the GPU instances | `PUBLIC_KEY` | the key in `~/.ssh`; required in CloudShell |
 | Instance types to acquire | `INSTANCE_TYPES` | `g7e.48xlarge g7.48xlarge` |
 | Regions to acquire capacity in | `REGIONS` | empty: every supported Region enabled in the account |
 | VPC address range (a /18) | `VPC_CIDR` | `10.200.0.0/18` |
@@ -58,8 +58,9 @@ Check before writing the file:
 - `VPC_CIDR` must not overlap the bastion VPC or any network the user will peer with. If unsure, ask for the bastion
   VPC's CIDR. Changing it after deployment requires removing the Regions first. It cannot be in 10.0.0.0/16 or
   172.31.0.0/16.
-- IAM allows launching only the families of `INSTANCE_TYPES`. To add other types in the console later, list every family in
-  `ALLOWED_FAMILIES`.
+- IAM allows launching only the families of `INSTANCE_TYPES`; other sizes of those families can be added in the console.
+  For a new family, add it to `INSTANCE_TYPES` and run `01-iam.sh` and `05-seed.sh` with `--apply` (after approval), or
+  list every family in `ALLOWED_FAMILIES` up front.
 - Find the caller's IAM role ARN for `CONSOLE_OPERATOR_ARNS` with `aws iam get-role --role-name <name>` (SSO roles have a
   path). The local console does not work without it.
 - A custom AMI and its snapshots need the tag `app=gpu-hunter`, or launches are denied.

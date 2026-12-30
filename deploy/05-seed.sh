@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # 第 5 步：把各区域的资源 ID 和全局设置写进状态表，再让控制器查询机型规格、支持的可用区、价格和初始权重。
-# 资源 ID 每次刷新；启用开关、权重、密钥对、模板版本、堡垒机和通知设置只在没有时写入，不覆盖控制台里改过的值。
-# 附加标签、放行的机型和通知主题每次按配置写入；轮询间隔、台数上限、有效期、闲置检测只在 config.env 里填了时写入。
+# 资源 ID 每次刷新；启用开关、权重、密钥对、模板版本和通知设置只在没有时写入，不覆盖控制台里改过的值。
+# 附加标签、放行的机型和通知主题每次按配置写入。轮询间隔、台数上限、有效期、闲置检测和堡垒机地址：首次部署写入，
+# 之后只有 config.env 里改了值才覆盖控制台里的设置。
 # 实例只开在私有子网里，放 NAT 的公有子网不写进区域配置。
 # 初始权重 = 0.5 × Spot placement score/10 + 0.3 × min(支持的可用区数, 4)/4。之后在控制台改。
 . "$(dirname "$0")/lib.sh"
@@ -10,10 +11,6 @@ parse_args "$@"; load_config; check_account
 
 R=$CONTROL_REGION
 A=$ACCOUNT_ID
-# 生成登录命令用的堡垒机地址；没单独给时用 BASTION_CIDR 里第一个单个 IP
-HOST="${BASTION_HOST:-}"
-[ -n "$HOST" ] || HOST=$(bastion_cidrs | sed -n 's#/32$##p' | head -1)
-
 write_item() { # pk sk 表达式 名称JSON 值JSON
   aws dynamodb update-item --region $R --table-name $TABLE_NAME \
     --key "$(jq -nc --arg p "$1" --arg s "$2" '{pk:{S:$p},sk:{S:$s}}')" \
@@ -51,32 +48,19 @@ resolve_regions
 log "1/3 区域资源"
 for_each_region seed_region
 
-idle_field() { # 字段名 DynamoDB值JSON
-  write_item SETTINGS GLOBAL 'SET #i.#f = :v' "$(jq -nc --arg f "$1" '{"#i":"idle","#f":$f}')" "$(jq -nc --argjson v "$2" '{":v":$v}')"
-}
-
 log "2/3 全局设置"
 TOPIC_ARN="arn:aws:sns:$R:$A:gpu-hunter-notify"
 if [ "$APPLY" -eq 1 ]; then
+  current=$(aws dynamodb get-item --region $R --table-name $TABLE_NAME --key '{"pk":{"S":"SETTINGS"},"sk":{"S":"GLOBAL"}}' \
+    --consistent-read --query Item --output json)
+  merged=$(merge_console_defaults "$(printf '%s' "${current:-null}" | from_ddb)" "$(console_defaults_json)")
   set_json=$(jq -nc --arg role "arn:aws:iam::$A:role/gpu-hunter-console-control" --arg a "$A" --argjson fams "$(families_json)" \
-    --argjson tags "$EXTRA_TAGS_JSON" --argjson topics "$(allowed_topics_json)" \
-    --arg interval "${POLL_INTERVAL_SECONDS:-}" --arg count "${MAX_COUNT_PER_TYPE:-}" --arg expire "${DEFAULT_EXPIRE_HOURS:-}" '
-    {control_role_arn:$role, account:$a, allowed_families:$fams, extra_tags:$tags, allowed_topics:$topics}
-    + ([["interval_seconds", $interval], ["max_count_per_type", $count], ["default_expire_hours", $expire]]
-       | map(select(.[1] != "") | {(.[0]): (.[1] | tonumber)}) | add // {})')
-  keep_json=$(jq -nc --arg host "$HOST" --arg user "${BASTION_USER:-ec2-user}" --arg topic "$TOPIC_ARN" --argjson set "$set_json" \
-    '{interval_seconds:30, max_count_per_type:8, max_launch_calls_per_tick:16, default_expire_hours:0,
-      notify:{topic_arn:$topic}} + (if $host == "" then {} else {bastion:{host:$host, user:$user}} end)
-     | with_entries(select(.key as $k | $set | has($k) | not))')
+    --argjson tags "$EXTRA_TAGS_JSON" --argjson topics "$(allowed_topics_json)" --argjson merged "$merged" \
+    '{control_role_arn:$role, account:$a, allowed_families:$fams, extra_tags:$tags, allowed_topics:$topics} + $merged')
+  keep_json=$(jq -nc --arg topic "$TOPIC_ARN" '{max_launch_calls_per_tick:16, notify:{topic_arn:$topic}}')
   put_fields SETTINGS GLOBAL "$set_json" "$keep_json"
-  if [ -n "${IDLE_DETECTION:-}${IDLE_THRESHOLD_PERCENT:-}${IDLE_MINUTES:-}" ]; then
-    write_item SETTINGS GLOBAL 'SET #i = if_not_exists(#i, :e)' '{"#i":"idle"}' '{":e":{"M":{}}}'
-    [ -z "${IDLE_DETECTION:-}" ] || idle_field enabled "{\"BOOL\":$([ "$IDLE_DETECTION" = yes ] && echo true || echo false)}"
-    [ -z "${IDLE_THRESHOLD_PERCENT:-}" ] || idle_field threshold "{\"N\":\"$((10#$IDLE_THRESHOLD_PERCENT))\"}"
-    [ -z "${IDLE_MINUTES:-}" ] || idle_field minutes "{\"N\":\"$((10#$IDLE_MINUTES))\"}"
-  fi
   did "全局设置"
-else plan "写入全局设置（账号、control role、放行的机型和通知主题、附加标签、堡垒机 ${HOST:-未配置}）"; fi
+else plan "写入全局设置（账号、control role、放行的机型和通知主题、附加标签、控制台默认值、堡垒机 ${BASTION_HOST:-未配置}）"; fi
 
 log "3/3 机型目录（规格、支持的可用区、价格、初始权重）"
 if [ "$APPLY" -eq 1 ]; then

@@ -89,7 +89,7 @@ load_config() {
   KEY_NAME="${KEY_NAME:-gpu-hunter}"
   CONTROL_REGION="${CONTROL_REGION:-us-east-1}"
   [ -n "$(slot_of "$CONTROL_REGION")" ] || die "CONTROL_REGION 不在支持的区域清单内: $CONTROL_REGION"
-  REGIONS="${REGIONS:-}"; REGIONS="${REGIONS//,/ }"
+  REGIONS="${REGIONS:-all}"; REGIONS="${REGIONS//,/ }"; [ "$REGIONS" != all ] || REGIONS=""
   VPC_CIDR="${VPC_CIDR:-10.200.0.0/18}"
   parse_vpc_cidr
   INSTANCE_TYPES="${INSTANCE_TYPES:-g7e.48xlarge g7.48xlarge}"; INSTANCE_TYPES="${INSTANCE_TYPES//,/ }"
@@ -97,6 +97,7 @@ load_config() {
 }
 
 # ---------- 可选项：默认值和校验。有一项不对就停，不带着半截配置部署 ----------
+# 这里的默认值和 config.env.example 里写的一致（测试会核对）。auto 表示按样例里说明的规则取值
 yes_no() { # yes_no 名称 值 默认值
   case "$(printf '%s' "${2:-$3}" | tr '[:upper:]' '[:lower:]')" in
     yes|true|1) echo yes ;;
@@ -104,23 +105,43 @@ yes_no() { # yes_no 名称 值 默认值
     *) die "$1 要写 yes 或 no: $2" ;;
   esac
 }
-int_range() { # int_range 名称 值 最小 最大；值为空时不检查
-  [ -n "$2" ] || return 0
-  case "$2" in *[!0-9]*) die "$1 要填整数: $2" ;; esac
+int_range() { # int_range 名称 值 最小 最大
+  case "$2" in ''|*[!0-9]*) die "$1 要填整数: $2" ;; esac
   { [ "$((10#$2))" -ge "$3" ] && [ "$((10#$2))" -le "$4" ]; } || die "$1 要在 $3 到 $4 之间: $2"
 }
 matches() { grep -Eq "$2" <<<"$1"; }
 
 load_options() {
-  local t p hit add fams
+  local t p hit add fams explicit
+  int_range PARALLEL "$PARALLEL" 1 16
+  # 密钥：没给公钥内容和文件时用本机的默认公钥
+  PUBLIC_KEY="${PUBLIC_KEY:-}"
+  PUBLIC_KEY_FILE="${PUBLIC_KEY_FILE:-auto}"
+  PUBLIC_KEY_AUTO=""
+  if [ "$PUBLIC_KEY_FILE" = auto ]; then
+    PUBLIC_KEY_FILE=""
+    if [ -z "$PUBLIC_KEY" ]; then
+      PUBLIC_KEY_AUTO=1
+      for t in "${HOME:-}/.ssh/id_ed25519.pub" "${HOME:-}/.ssh/id_rsa.pub"; do
+        if [ -f "$t" ]; then PUBLIC_KEY_FILE="$t"; break; fi
+      done
+    fi
+  fi
   # 网络
   NAT_GATEWAY=$(yes_no NAT_GATEWAY "${NAT_GATEWAY:-}" no)
+  BASTION_CIDR="${BASTION_CIDR:-}"
   bastion_cidrs >/dev/null
   BASTION_PORTS="${BASTION_PORTS:-22}"; BASTION_PORTS="${BASTION_PORTS//,/ }"
   set -f
   for t in $BASTION_PORTS; do int_range BASTION_PORTS "$t" 1 65535; done
-  # IAM 允许申请和预留的机型（写法同 StringLike）。没填时只放行 INSTANCE_TYPES 用到的系列
-  fams="${ALLOWED_FAMILIES:-}"; fams="${fams//,/ }"
+  set +f
+  BASTION_USER="${BASTION_USER:-ec2-user}"
+  BASTION_HOST="${BASTION_HOST:-auto}"
+  [ "$BASTION_HOST" != auto ] || BASTION_HOST=$(bastion_cidrs | sed -n 's#/32$##p' | sed -n '1p')
+  # IAM 允许申请和预留的机型（写法同 StringLike）。auto 只放行 INSTANCE_TYPES 用到的系列
+  explicit="${ALLOWED_FAMILIES:-auto}"; [ "$explicit" != auto ] || explicit=""
+  fams="${explicit//,/ }"
+  set -f
   for p in $fams; do matches "$p" '^[a-z0-9*?.-]+$' || die "ALLOWED_FAMILIES 不合法: $p"; done
   for t in $INSTANCE_TYPES; do
     matches "$t" '^[a-z0-9-]+\.[a-z0-9-]+$' || die "INSTANCE_TYPES 里有不合法的机型名: $t"
@@ -131,30 +152,29 @@ load_options() {
     done
     [ "$hit" = 0 ] || continue
     # 自己填过放行清单的只补这一个机型，不扩大到整个系列
-    if [ -n "${ALLOWED_FAMILIES:-}" ]; then add="$t"; else add="${t%%.*}.*"; fi
+    if [ -n "$explicit" ]; then add="$t"; else add="${t%%.*}.*"; fi
     fams="$fams $add"
   done
   set +f
   ALLOWED_FAMILIES="${fams# }"
   # 实例
+  AMI_SSM_PARAM="${AMI_SSM_PARAM:-/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-24.04/latest/ami-id}"
+  OPEN_RESERVATION_REGIONS="${OPEN_RESERVATION_REGIONS-eu-north-1}"
   ROOT_VOLUME_GB="${ROOT_VOLUME_GB:-300}"; int_range ROOT_VOLUME_GB "$ROOT_VOLUME_GB" 8 16384
   ROOT_VOLUME_TYPE="${ROOT_VOLUME_TYPE:-gp3}"
   case "$ROOT_VOLUME_TYPE" in gp3|gp2|io1|io2) ;; *) die "ROOT_VOLUME_TYPE 只能是 gp3、gp2、io1、io2: $ROOT_VOLUME_TYPE" ;; esac
-  ROOT_VOLUME_IOPS="${ROOT_VOLUME_IOPS:-}"; int_range ROOT_VOLUME_IOPS "$ROOT_VOLUME_IOPS" 100 256000
-  ROOT_VOLUME_THROUGHPUT="${ROOT_VOLUME_THROUGHPUT:-}"; int_range ROOT_VOLUME_THROUGHPUT "$ROOT_VOLUME_THROUGHPUT" 125 2000
-  case "$ROOT_VOLUME_TYPE" in io*) [ -n "$ROOT_VOLUME_IOPS" ] || die "$ROOT_VOLUME_TYPE 要同时填 ROOT_VOLUME_IOPS" ;; esac
-  [ -z "$ROOT_VOLUME_THROUGHPUT" ] || [ "$ROOT_VOLUME_TYPE" = gp3 ] || die "ROOT_VOLUME_THROUGHPUT 只用于 gp3"
+  ROOT_VOLUME_IOPS="${ROOT_VOLUME_IOPS:-3000}"; int_range ROOT_VOLUME_IOPS "$ROOT_VOLUME_IOPS" 100 256000
+  ROOT_VOLUME_THROUGHPUT="${ROOT_VOLUME_THROUGHPUT:-125}"; int_range ROOT_VOLUME_THROUGHPUT "$ROOT_VOLUME_THROUGHPUT" 125 2000
   EBS_KMS_KEY_ALIAS="${EBS_KMS_KEY_ALIAS:-}"
   if [ -n "$EBS_KMS_KEY_ALIAS" ]; then
     matches "$EBS_KMS_KEY_ALIAS" '^alias/[A-Za-z0-9/_-]+$' || die "EBS_KMS_KEY_ALIAS 要写成 alias/名称: $EBS_KMS_KEY_ALIAS"
     case "$EBS_KMS_KEY_ALIAS" in alias/aws/*) die "用 AWS 托管密钥时不用填 EBS_KMS_KEY_ALIAS" ;; esac
   fi
   USER_DATA_FILE="${USER_DATA_FILE:-}"
-  [ -z "$USER_DATA_FILE" ] || [ -f "$USER_DATA_FILE" ] || die "找不到 USER_DATA_FILE: $USER_DATA_FILE"
   INSTANCE_PROFILE_ROLE="${INSTANCE_PROFILE_ROLE:-}"
   [ -z "$INSTANCE_PROFILE_ROLE" ] || matches "$INSTANCE_PROFILE_ROLE" '^[A-Za-z0-9+=,.@_-]{1,64}$' \
     || die "INSTANCE_PROFILE_ROLE 填角色名，不是 ARN: $INSTANCE_PROFILE_ROLE"
-  # 治理
+  # 治理和通知
   PERMISSIONS_BOUNDARY="${PERMISSIONS_BOUNDARY:-}"
   [ -z "$PERMISSIONS_BOUNDARY" ] || matches "$PERMISSIONS_BOUNDARY" "^arn:aws:iam::($ACCOUNT_ID|aws):policy/[A-Za-z0-9+=,.@_/-]+\$" \
     || die "PERMISSIONS_BOUNDARY 要填本账号或 AWS 托管策略的 ARN: $PERMISSIONS_BOUNDARY"
@@ -163,20 +183,33 @@ load_options() {
     1|3|5|7|14|30|60|90|120|150|180|365|400|545|731|1096|1827|2192|2557|2922|3288|3653) ;;
     *) die "LOG_RETENTION_DAYS 不是 CloudWatch Logs 支持的天数: $LOG_RETENTION_DAYS" ;;
   esac
+  NOTIFY_EMAILS="${NOTIFY_EMAILS:-}"; NOTIFY_EMAILS="${NOTIFY_EMAILS//,/ }"
   NOTIFY_TOPIC_ARNS="${NOTIFY_TOPIC_ARNS:-}"; NOTIFY_TOPIC_ARNS="${NOTIFY_TOPIC_ARNS//,/ }"
   set -f
   for t in $NOTIFY_TOPIC_ARNS; do
     matches "$t" '^arn:aws:sns:[a-z0-9-]+:[0-9]{12}:[A-Za-z0-9_*-]+$' || die "NOTIFY_TOPIC_ARNS 不是 SNS 主题 ARN: $t"
   done
   set +f
+  EXTRA_TAGS="${EXTRA_TAGS:-}"
   parse_tags
-  # 控制台默认值：填了就以配置为准，每次部署写入；不填就保留控制台里的值
-  int_range POLL_INTERVAL_SECONDS "${POLL_INTERVAL_SECONDS:-}" 5 600
-  int_range MAX_COUNT_PER_TYPE "${MAX_COUNT_PER_TYPE:-}" 1 64
-  int_range DEFAULT_EXPIRE_HOURS "${DEFAULT_EXPIRE_HOURS:-}" 0 720
-  [ -z "${IDLE_DETECTION:-}" ] || IDLE_DETECTION=$(yes_no IDLE_DETECTION "$IDLE_DETECTION" yes)
-  int_range IDLE_THRESHOLD_PERCENT "${IDLE_THRESHOLD_PERCENT:-}" 1 99
-  int_range IDLE_MINUTES "${IDLE_MINUTES:-}" 5 10080
+  # 控制台默认值（首次部署写入，之后只有这里改了值才覆盖控制台里的设置）
+  POLL_INTERVAL_SECONDS="${POLL_INTERVAL_SECONDS:-30}"; int_range POLL_INTERVAL_SECONDS "$POLL_INTERVAL_SECONDS" 5 600
+  MAX_COUNT_PER_TYPE="${MAX_COUNT_PER_TYPE:-8}"; int_range MAX_COUNT_PER_TYPE "$MAX_COUNT_PER_TYPE" 1 64
+  DEFAULT_EXPIRE_HOURS="${DEFAULT_EXPIRE_HOURS:-0}"; int_range DEFAULT_EXPIRE_HOURS "$DEFAULT_EXPIRE_HOURS" 0 720
+  IDLE_DETECTION=$(yes_no IDLE_DETECTION "${IDLE_DETECTION:-}" yes)
+  IDLE_THRESHOLD_PERCENT="${IDLE_THRESHOLD_PERCENT:-5}"; int_range IDLE_THRESHOLD_PERCENT "$IDLE_THRESHOLD_PERCENT" 1 99
+  IDLE_MINUTES="${IDLE_MINUTES:-60}"; int_range IDLE_MINUTES "$IDLE_MINUTES" 5 10080
+  # 控制台装在 EC2 上时用
+  CONSOLE_INSTANCE_ID="${CONSOLE_INSTANCE_ID:-}"
+  CONSOLE_REGION="${CONSOLE_REGION:-auto}"; [ "$CONSOLE_REGION" != auto ] || CONSOLE_REGION="$CONTROL_REGION"
+  CONSOLE_OPERATOR_ARNS="${CONSOLE_OPERATOR_ARNS:-}"; CONSOLE_OPERATOR_ARNS="${CONSOLE_OPERATOR_ARNS//,/ }"
+  CONSOLE_BIND="${CONSOLE_BIND:-127.0.0.1}"
+  CONSOLE_PORT="${CONSOLE_PORT:-8080}"; int_range CONSOLE_PORT "$CONSOLE_PORT" 1 65535
+}
+
+check_files() { # 部署用到的本地文件，做任何变更前检查。拆除不需要它们，所以不放在 load_config 里
+  [ -z "$USER_DATA_FILE" ] || [ -f "$USER_DATA_FILE" ] || die "找不到 USER_DATA_FILE: $USER_DATA_FILE"
+  [ -z "$PUBLIC_KEY_FILE" ] || [ -f "$PUBLIC_KEY_FILE" ] || die "找不到 PUBLIC_KEY_FILE: $PUBLIC_KEY_FILE"
 }
 
 parse_tags() { # EXTRA_TAGS="team=ai,cost-center=1234" → EXTRA_TAGS_JSON
@@ -189,6 +222,36 @@ parse_tags() { # EXTRA_TAGS="team=ai,cost-center=1234" → EXTRA_TAGS_JSON
           or (.key | test("^(aws:|gpu-hunter)"; "i")) or .key == "app" or .key == "Name")
       then error("bad tag") else from_entries end' 2>/dev/null) ||
     die "EXTRA_TAGS 写成 键=值,键=值（最多 40 个；键不能以 aws: 或 gpu-hunter 开头，不能用 app、Name）: ${EXTRA_TAGS:-}"
+}
+
+# ---------- 控制台默认值：只有 config.env 里改过的值才覆盖控制台里的设置 ----------
+# applied_config 记下上次部署时配置里的值：和它一样说明配置没改，保留控制台里现在的值
+console_defaults_json() {
+  jq -nc --arg interval "$POLL_INTERVAL_SECONDS" --arg count "$MAX_COUNT_PER_TYPE" --arg expire "$DEFAULT_EXPIRE_HOURS" \
+    --arg idle "$IDLE_DETECTION" --arg threshold "$IDLE_THRESHOLD_PERCENT" --arg minutes "$IDLE_MINUTES" \
+    --arg host "$BASTION_HOST" --arg user "$BASTION_USER" '
+    {"interval_seconds":($interval|tonumber), "max_count_per_type":($count|tonumber), "default_expire_hours":($expire|tonumber),
+     "idle.enabled":($idle == "yes"), "idle.threshold":($threshold|tonumber), "idle.minutes":($minutes|tonumber)}
+    + (if $host == "" then {} else {"bastion.host":$host, "bastion.user":$user} end)'
+}
+merge_console_defaults() { # 当前设置（普通 JSON） console_defaults_json 的输出 → 要写入的字段
+  jq -nc --argjson current "$1" --argjson wanted "$2" '
+    {"interval_seconds":30, "max_count_per_type":8, "default_expire_hours":0,
+     "idle.enabled":true, "idle.threshold":5, "idle.minutes":60} as $builtin
+    | ($current.applied_config // {}) as $applied
+    | reduce ($wanted | to_entries[]) as $w ($current;
+        ($w.key | split(".")) as $path
+        | getpath($path) as $have
+        | (if ($applied | has($w.key)) then $applied[$w.key] else $builtin[$w.key] end) as $last
+        | if $have != null and ($last == null or $w.value == $last) then . else setpath($path; $w.value) end)
+    | {interval_seconds, max_count_per_type, default_expire_hours, idle, bastion}
+    | with_entries(select(.value != null))
+    | . + {applied_config: ($applied + $wanted)}'
+}
+from_ddb() { # DynamoDB 属性值格式 → 普通 JSON；没有记录时输出 {}
+  jq -c 'def v: if has("S") then .S elif has("N") then (.N|tonumber) elif has("BOOL") then .BOOL elif has("NULL") then null
+              elif has("L") then (.L|map(v)) else (.M|with_entries(.value |= v)) end;
+         (. // {}) | with_entries(.value |= v)'
 }
 
 families_json() { printf '%s\n' "$ALLOWED_FAMILIES" | tr ' ' '\n' | grep . | jq -R . | jq -sc .; }

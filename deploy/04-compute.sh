@@ -6,19 +6,23 @@
 . "$(dirname "$0")/lib.sh"
 usage() { echo "用法: ./04-compute.sh [--config 文件] [--region 区域]... [--apply]（先执行 03-network.sh）"; }
 parse_args "$@"; load_config; check_account
-[ -n "${PUBLIC_KEY:-}" ] || { [ -n "${PUBLIC_KEY_FILE:-}" ] && [ -f "$PUBLIC_KEY_FILE" ]; } \
-  || die "config.env 里要填 PUBLIC_KEY（公钥内容）或 PUBLIC_KEY_FILE（公钥文件路径）"
 
 R=$CONTROL_REGION
 A=$ACCOUNT_ID
 TABLE_ARN="arn:aws:dynamodb:$R:$A:table/$TABLE_NAME"
-AMI_SSM_PARAM="${AMI_SSM_PARAM:-/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-24.04/latest/ami-id}"
 WORKER_ENV=$(jq -nc --arg t "$TABLE_ARN" --arg region "$R" '{Variables:{TABLE_ARN:$t,TABLE_REGION:$region}}')
 package worker
 KEY_FILE="$BUILD_DIR/key.pub"
-if [ -n "${PUBLIC_KEY:-}" ]; then printf '%s\n' "$PUBLIC_KEY" >"$KEY_FILE"; else cp "$PUBLIC_KEY_FILE" "$KEY_FILE"; fi
-grep -Eq '^(ssh-ed25519|ssh-rsa) ' "$KEY_FILE" || die "公钥要以 ssh-ed25519 或 ssh-rsa 开头"
-WANTED_KEY=$(awk '{print $1" "$2; exit}' "$KEY_FILE")
+WANTED_KEY=""
+if [ -n "$PUBLIC_KEY" ]; then printf '%s\n' "$PUBLIC_KEY" >"$KEY_FILE"
+elif [ -n "$PUBLIC_KEY_FILE" ]; then
+  [ -f "$PUBLIC_KEY_FILE" ] || die "找不到 PUBLIC_KEY_FILE: $PUBLIC_KEY_FILE"
+  cp "$PUBLIC_KEY_FILE" "$KEY_FILE"
+fi
+if [ -f "$KEY_FILE" ]; then
+  grep -Eq '^(ssh-ed25519|ssh-rsa) ' "$KEY_FILE" || die "公钥要以 ssh-ed25519 或 ssh-rsa 开头"
+  WANTED_KEY=$(awk '{print $1" "$2; exit}' "$KEY_FILE")
+fi
 
 USER_DATA="$ROOT_DIR/src/common/gpu_probe.sh"
 if [ -n "$USER_DATA_FILE" ]; then
@@ -36,7 +40,6 @@ if [ -n "$INSTANCE_PROFILE_ROLE" ]; then
 fi
 
 # 容量预留偏好：none 时以后能给单台运行中的实例建定向预留；实测 eu-north-1 不允许改运行中实例，用 open
-OPEN_RESERVATION_REGIONS="${OPEN_RESERVATION_REGIONS-eu-north-1}"
 preference_of() { case " $OPEN_RESERVATION_REGIONS " in *" $1 "*) echo open ;; *) echo none ;; esac; }
 
 template_data() { # 安全组 根设备名 预留偏好
@@ -47,8 +50,8 @@ template_data() { # 安全组 根设备名 预留偏好
      CapacityReservationSpecification:{CapacityReservationPreference:$pref},
      MetadataOptions:{HttpTokens:"required", HttpPutResponseHopLimit:2},
      BlockDeviceMappings:[{DeviceName:$root, Ebs:({VolumeSize:$gb, VolumeType:$type, Encrypted:true, DeleteOnTermination:true}
-       + (if $iops != "" then {Iops:($iops|tonumber)} else {} end)
-       + (if $throughput != "" then {Throughput:($throughput|tonumber)} else {} end)
+       + (if ($type | IN("gp3", "io1", "io2")) then {Iops:($iops|tonumber)} else {} end)
+       + (if $type == "gp3" then {Throughput:($throughput|tonumber)} else {} end)
        + (if $kms != "" then {KmsKeyId:$kms} else {} end))}],
      TagSpecifications:[{ResourceType:"instance", Tags:$tags}, {ResourceType:"volume", Tags:$tags}]}
     + (if $profile != "" then {IamInstanceProfile:{Name:$profile}} else {} end)'
@@ -60,11 +63,15 @@ key_pair() { # 区域。公钥变了就换掉（只换本平台建的）
     --query 'KeyPairs[0].[PublicKey, Tags[?Key==`app`].Value | [0]]' --output text 2>/dev/null || true)
   if [ -n "$current" ]; then
     owner=$(echo "$current" | awk -F'\t' '{print $NF}' | tail -1)
+    # 没指定公钥时沿用本平台已导入的密钥对，换一台机器部署不会把它换掉
+    if [ "$owner" = "$APP" ] && { [ -n "$PUBLIC_KEY_AUTO" ] || [ -z "$WANTED_KEY" ]; }; then skip "密钥对 ${KEY_NAME}（沿用已导入的公钥）"; return 0; fi
     if [ "$(echo "$current" | awk '{print $1" "$2; exit}')" = "$WANTED_KEY" ]; then skip "密钥对 $KEY_NAME"; return 0; fi
     [ "$owner" = "$APP" ] || die "$r 已经有同名密钥对 ${KEY_NAME}（不是本平台建的，公钥也不同），换一个 KEY_NAME"
     if [ "$APPLY" -ne 1 ]; then plan "换掉密钥对 $KEY_NAME 的公钥"; return 0; fi
     aws ec2 delete-key-pair --region "$r" --key-name "$KEY_NAME" >/dev/null
-  elif [ "$APPLY" -ne 1 ]; then plan "导入密钥对 $KEY_NAME"; return 0; fi
+  elif [ -z "$WANTED_KEY" ]; then
+    die "没有可用的 SSH 公钥：在 config.env 里填 PUBLIC_KEY 或 PUBLIC_KEY_FILE（CloudShell 里没有默认公钥）"
+  elif [ "$APPLY" -ne 1 ]; then plan "导入密钥对 ${KEY_NAME}（公钥来自 ${PUBLIC_KEY_FILE:-PUBLIC_KEY}）"; return 0; fi
   aws ec2 import-key-pair --region "$r" --key-name "$KEY_NAME" --public-key-material "fileb://$KEY_FILE" \
     --tag-specifications "$(tags_spec key-pair "$KEY_NAME")" >/dev/null
   did "导入密钥对 ${KEY_NAME}（新启动的实例用这个公钥）"

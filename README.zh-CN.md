@@ -75,7 +75,7 @@ python3 tests/local_sim.py      # 打开 http://127.0.0.1:8765/#key=demo
 ```bash
 git clone https://github.com/hy714335634/aws-gpu-hunter.git
 cd aws-gpu-hunter
-cp deploy/config.env.example deploy/config.env    # 填写 ACCOUNT_ID、PUBLIC_KEY 和 CONSOLE_OPERATOR_ARNS（您的 IAM 角色）
+cp deploy/config.env.example deploy/config.env    # 填写 ACCOUNT_ID、CONSOLE_OPERATOR_ARNS；CloudShell 中还需 PUBLIC_KEY
 ./prepare-regions.sh check --account <账号ID>       # 区域状态和 GPU 配额
 ./deploy/deploy.sh                                 # 演练，只列出将创建的资源
 ./deploy/deploy.sh --apply
@@ -92,12 +92,13 @@ cp deploy/config.env.example deploy/config.env    # 填写 ACCOUNT_ID、PUBLIC_K
 
 ## 主要配置项
 
-在 `deploy/config.env` 中设置（已在 `.gitignore` 中），只有 `ACCOUNT_ID` 和 `PUBLIC_KEY` 必填。
+在 `deploy/config.env` 中设置（已在 `.gitignore` 中）。只有 `ACCOUNT_ID` 必填（CloudShell 没有 SSH 公钥，还需填
+`PUBLIC_KEY`），其他参数在样例文件中都写有默认值和说明。
 
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
 | `INSTANCE_TYPES` | `g7e.48xlarge g7.48xlarge` | 初始化时加入目录的机型 |
-| `REGIONS` | 账号中已启用的全部支持区域 | 部署区域 |
+| `REGIONS` | `all` | 部署区域；`all` 为账号中已启用的全部支持区域 |
 | `CONTROL_REGION` | `us-east-1` | 状态表、控制器和通知主题所在区域 |
 | `VPC_CIDR` | `10.200.0.0/18` | 各区域 VPC 从这个 /18 中划分，不能与堡垒机 VPC 重叠 |
 | `NAT_GATEWAY` | `no` | `yes` 时每个区域建公有子网和 NAT 网关，私有子网经它出网（按小时计费） |
@@ -106,7 +107,7 @@ cp deploy/config.env.example deploy/config.env    # 填写 ACCOUNT_ID、PUBLIC_K
 | `EBS_KMS_KEY_ALIAS` | 空 | 根盘加密使用您自己的 KMS 密钥 |
 | `USER_DATA_FILE` | 空 | 每台实例启动时执行的脚本 |
 | `INSTANCE_PROFILE_ROLE` | 空 | 挂到 GPU 实例上的 IAM 角色 |
-| `ALLOWED_FAMILIES` | `INSTANCE_TYPES` 用到的系列 | IAM 允许申请和预留的机型 |
+| `ALLOWED_FAMILIES` | `auto` | IAM 允许申请和预留的机型；`auto` 为 `INSTANCE_TYPES` 用到的系列 |
 | `PERMISSIONS_BOUNDARY` | 空 | 所有角色的权限边界 |
 | `EXTRA_TAGS` | 空 | 加到新建资源和实例上的标签，用于分账 |
 | `LOG_RETENTION_DAYS` | `30` | CloudWatch Logs 保留天数 |
@@ -115,7 +116,8 @@ cp deploy/config.env.example deploy/config.env    # 填写 ACCOUNT_ID、PUBLIC_K
 | `IDLE_DETECTION`、`IDLE_THRESHOLD_PERCENT`、`IDLE_MINUTES` | `yes`、`5`、`60` | GPU 闲置提醒 |
 | `CONSOLE_OPERATOR_ARNS` | 空 | 可以在本机运行控制台的 IAM 角色或用户 |
 
-根盘、密钥、启动脚本和实例角色写进首次部署时创建的启动模板，之后在控制台修改。全部配置项见
+根盘、密钥、启动脚本和实例角色写进首次部署时创建的启动模板，之后在控制台修改。以后新增机型见
+[新增机型](docs/deployment.zh-CN.md#新增机型)。全部配置项见
 [`deploy/config.env.example`](deploy/config.env.example)。
 
 ## 安全
@@ -151,8 +153,8 @@ cp deploy/config.env.example deploy/config.env    # 填写 ACCOUNT_ID、PUBLIC_K
 2026 年 12 月在真实账号用 t3 机型验证：23 个区域部署和无残留拆除；一个任务在 8 个区域开通 8 台，用时 20 秒，数量未超出；
 按实例创建容量预留；GPU 闲置检测（使用替代的 `nvidia-smi`）。
 
-`NAT_GATEWAY` 等后续新增的配置项和收紧后的 IAM 策略，经过单元测试、本地 AWS 模拟器上的脚本全流程、IAM Access Analyzer
-和策略模拟器验证，尚未在真实账号部署。
+随后在真实账号的单个区域用 t3.micro 验证了 NAT 和收紧后的 IAM 角色：私有子网实例经 NAT 访问公网、容量预留、修改启动模板、
+释放、新增机型系列、拆除无残留。`EBS_KMS_KEY_ALIAS`、`PERMISSIONS_BOUNDARY`、自定义 AMI 和装在 EC2 上的控制台尚未在真实账号验证。
 
 尚未验证真实的 G7e、G7 容量申请、GPU 读数和预留。平台不能创造容量，获取速度取决于 AWS 实际可用容量。
 

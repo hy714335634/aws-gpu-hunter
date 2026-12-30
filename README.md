@@ -108,7 +108,7 @@ Run in [AWS CloudShell](https://aws.amazon.com/cloudshell/) of the account that 
 ```bash
 git clone https://github.com/hy714335634/aws-gpu-hunter.git
 cd aws-gpu-hunter
-cp deploy/config.env.example deploy/config.env   # set ACCOUNT_ID, PUBLIC_KEY and CONSOLE_OPERATOR_ARNS (your IAM role)
+cp deploy/config.env.example deploy/config.env   # set ACCOUNT_ID, CONSOLE_OPERATOR_ARNS; PUBLIC_KEY in CloudShell
 ./prepare-regions.sh check --account <ACCOUNT_ID>          # Region status and GPU quotas
 ./deploy/deploy.sh                                # dry run: shows what will be created
 ./deploy/deploy.sh --apply
@@ -139,12 +139,13 @@ wait for approval before changing anything.
 
 ## Configuration
 
-Set in `deploy/config.env` (git-ignored). Only `ACCOUNT_ID` and `PUBLIC_KEY` are required.
+Set in `deploy/config.env` (git-ignored). Only `ACCOUNT_ID` is required (and `PUBLIC_KEY` in CloudShell, which has no SSH
+key of its own). Every other key is written out with its default and explained in the example file.
 
 | Key | Default | Meaning |
 |---|---|---|
 | `INSTANCE_TYPES` | `g7e.48xlarge g7.48xlarge` | Instance types added to the catalog; more can be added in the console |
-| `REGIONS` | all enabled supported Regions | Regions to deploy to |
+| `REGIONS` | `all` | Regions to deploy to; `all` is every supported Region enabled in the account |
 | `CONTROL_REGION` | `us-east-1` | Region of the DynamoDB table, controller and SNS topic |
 | `VPC_CIDR` | `10.200.0.0/18` | Address range the per-Region VPCs are cut from. Must not overlap your bastion VPC |
 | `NAT_GATEWAY` | `no` | `yes`: a public subnet and NAT gateway per Region; private subnets route out through it (billed) |
@@ -153,7 +154,7 @@ Set in `deploy/config.env` (git-ignored). Only `ACCOUNT_ID` and `PUBLIC_KEY` are
 | `EBS_KMS_KEY_ALIAS` | empty | Your KMS key for root volumes |
 | `USER_DATA_FILE` | empty | Startup script run on every instance |
 | `INSTANCE_PROFILE_ROLE` | empty | IAM role attached to GPU instances |
-| `ALLOWED_FAMILIES` | families of `INSTANCE_TYPES` | What IAM allows to launch and reserve |
+| `ALLOWED_FAMILIES` | `auto` | What IAM allows to launch and reserve; `auto` is the families of `INSTANCE_TYPES` |
 | `PERMISSIONS_BOUNDARY` | empty | Permissions boundary on every role |
 | `EXTRA_TAGS` | empty | Tags on created resources and instances, for cost allocation |
 | `LOG_RETENTION_DAYS` | `30` | CloudWatch Logs retention |
@@ -163,7 +164,8 @@ Set in `deploy/config.env` (git-ignored). Only `ACCOUNT_ID` and `PUBLIC_KEY` are
 | `CONSOLE_OPERATOR_ARNS` | empty | IAM roles or users allowed to run the console locally |
 
 Root volume, key, startup script and instance role are written into the launch template when it is first created in a
-Region; change them later in the console. All keys are documented in
+Region; change them later in the console. To add instance types later, see
+[Adding instance types](docs/deployment.md#adding-instance-types). All keys are documented in
 [`deploy/config.env.example`](deploy/config.env.example).
 
 ## Which kind of Capacity Reservation?
@@ -217,9 +219,10 @@ Verified on a real AWS account in December 2026, using t3 instances:
 - Per-instance Capacity Reservations, including open matching in eu-north-1.
 - GPU idle detection (with a stand-in `nvidia-smi`) and release from the console.
 
-`NAT_GATEWAY` and the other settings added after that run, and the narrower IAM policies, have been checked with unit
-tests, an end-to-end run of the scripts against a local AWS mock, IAM Access Analyzer and the IAM policy simulator, but not
-yet deployed to a real account.
+`NAT_GATEWAY` and the narrower IAM roles were then verified on a real account in one Region with a t3.micro: a private
+instance reaching the internet through the NAT gateway, a Capacity Reservation, launch template editing, release, adding
+an instance family, and removal with nothing left behind. Not yet verified on a real account: `EBS_KMS_KEY_ALIAS`,
+`PERMISSIONS_BOUNDARY`, custom AMIs and the console installed on EC2 with the new roles.
 
 Not yet verified: acquiring real G7e or G7 capacity, their GPU readings and reservations. This tool cannot create capacity;
 how quickly you get GPUs depends on what AWS has available.

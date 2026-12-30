@@ -4,7 +4,7 @@
 . "$(dirname "$0")/lib.sh"
 usage() { echo "用法: ./deploy.sh [--apply] [--region 区域]... [--config 文件]"; }
 ARGS=("$@")
-parse_args "$@"; load_config; check_account
+parse_args "$@"; load_config; check_files; check_account
 command -v zip >/dev/null || die "需要 zip"
 command -v openssl >/dev/null || die "需要 openssl"
 # 个别区域失败（例如 VPC 配额满了）不挡住其他区域

@@ -27,8 +27,10 @@ cd aws-gpu-hunter
 cp deploy/config.env.example deploy/config.env
 ```
 
-Set `ACCOUNT_ID` (the scripts stop if the credentials are for another account) and `PUBLIC_KEY`. Every other key has a
-default; the file groups them into network, instance, permission and console settings. Invalid values stop the scripts
+Set `ACCOUNT_ID` (the scripts stop if the credentials are for another account). Every other key is written out with its
+default and a comment, grouped into network, instance, permission, notification and console settings. Without
+`PUBLIC_KEY`, the deploy uses `~/.ssh/id_ed25519.pub` or `id_rsa.pub` and keeps a key pair it has already imported;
+CloudShell has no key, so set `PUBLIC_KEY` there. Invalid values stop the scripts
 before anything changes. Choose `VPC_CIDR` and `CONTROL_REGION` before the first deployment: changing them later requires
 removing the deployment. `VPC_CIDR` cannot be in 10.0.0.0/16 or 172.31.0.0/16, because AWS does not let a VPC add
 addresses from those ranges.
@@ -110,6 +112,19 @@ NAT traffic is blocked; the script warns but does not change account settings.
 Audit log entries can only be added, never changed or deleted. `PERMISSIONS_BOUNDARY` sets a permissions boundary on all of them. The boundary must allow what the table lists, or the
 platform stops working. With `EBS_KMS_KEY_ALIAS`, the launcher role also gets use of the key with that alias.
 
+### Adding instance types
+
+IAM allows only the instance families in `ALLOWED_FAMILIES`, by default those of `INSTANCE_TYPES`. No part of the platform
+can change IAM, so the console cannot widen this itself:
+
+- Another size of an allowed family (for example `g7e.24xlarge` next to `g7e.48xlarge`): add it on the console's
+  instance types page.
+- A new family: add the type to `INSTANCE_TYPES`, then run `./deploy/01-iam.sh --apply` and `./deploy/05-seed.sh --apply`
+  with administrator credentials. The rest of the deployment stays as it is. The new family may need its own vCPU quota.
+
+To add any GPU type from the console without touching IAM later, list the families up front, for example
+`ALLOWED_FAMILIES="g*.* p*.*"`. The launcher can then start any of them.
+
 ## Console
 
 **Local:** put your IAM role or user ARN in `CONSOLE_OPERATOR_ARNS` before deploying (administrators too), then run
@@ -150,8 +165,9 @@ aws ssm put-parameter --region <CONTROL_REGION> --name /gpu-hunter/webhook-url -
 ## Update
 
 Pull the latest code and run `./deploy/deploy.sh --apply` again (restart `run-local.sh` if you use it). Launch templates are
-created once; manage later versions in the console. Console defaults such as `IDLE_MINUTES` are written on every deploy when
-set in `config.env`, and left alone when empty.
+created once; manage later versions in the console. Console defaults such as `IDLE_MINUTES` and the bastion address are
+written at the first deploy; a later deploy overwrites a setting changed in the console only if its value in `config.env`
+changed.
 
 When upgrading a deployment made before the narrower IAM policies:
 
