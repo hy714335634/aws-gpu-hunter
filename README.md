@@ -148,7 +148,7 @@ key of its own). Every other key is written out with its default and explained i
 
 | Key | Default | Meaning |
 |---|---|---|
-| `INSTANCE_TYPES` | `g7e.48xlarge g7.48xlarge` | Instance types added to the catalog; more can be added in the console |
+| `INSTANCE_TYPES` | `g7e.48xlarge g7.48xlarge` | Instance types pre-loaded into the catalog; add any other type in the console |
 | `REGIONS` | `all` | Regions to deploy to; `all` is every supported Region enabled in the account |
 | `CONTROL_REGION` | `us-east-1` | Region of the DynamoDB table, controller and SNS topic |
 | `VPC_CIDR` | `10.200.0.0/18` | Address range the per-Region VPCs are cut from. Must not overlap your bastion VPC |
@@ -158,7 +158,7 @@ key of its own). Every other key is written out with its default and explained i
 | `EBS_KMS_KEY_ALIAS` | empty | Your KMS key for root volumes |
 | `USER_DATA_FILE` | empty | Startup script run on every instance |
 | `INSTANCE_PROFILE_ROLE` | empty | IAM role attached to GPU instances |
-| `ALLOWED_FAMILIES` | `auto` | What IAM allows to launch and reserve; `auto` is the families of `INSTANCE_TYPES` |
+| `ALLOWED_FAMILIES` | `all` | What IAM allows to launch and reserve: `all` GPU and accelerator families, `auto` (families of `INSTANCE_TYPES`) or patterns |
 | `PERMISSIONS_BOUNDARY` | empty | Permissions boundary on every role |
 | `EXTRA_TAGS` | empty | Tags on created resources and instances, for cost allocation |
 | `LOG_RETENTION_DAYS` | `30` | CloudWatch Logs retention |
@@ -199,7 +199,8 @@ instances, not G7e or G7 (as of December 2026). If it offers the instance type y
 ## Security
 
 - Every component has its own IAM role. Nothing runs with the permissions of whoever deployed it.
-- The launcher can only start the allowed instance types (`ALLOWED_FAMILIES`), into this project's private subnets,
+- The launcher can only start the allowed instance types (`ALLOWED_FAMILIES`; by default every GPU and accelerator
+  family, narrow it with `auto`), into this project's private subnets,
   security groups and launch templates, from Amazon AMIs or your AMIs tagged `app=gpu-hunter`, without a public IP and
   without IMDSv1. It cannot change the platform's settings, instance catalog or audit log.
 - EC2 rights are split in two. The controller can create and cancel Capacity Reservations (allowed types, one instance

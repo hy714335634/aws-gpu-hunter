@@ -99,7 +99,7 @@ cp deploy/config.env.example deploy/config.env    # 填写 ACCOUNT_ID、CONSOLE_
 
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
-| `INSTANCE_TYPES` | `g7e.48xlarge g7.48xlarge` | 初始化时加入目录的机型 |
+| `INSTANCE_TYPES` | `g7e.48xlarge g7.48xlarge` | 初始化时加入目录的机型；其他机型在控制台添加 |
 | `REGIONS` | `all` | 部署区域；`all` 为账号中已启用的全部支持区域 |
 | `CONTROL_REGION` | `us-east-1` | 状态表、控制器和通知主题所在区域 |
 | `VPC_CIDR` | `10.200.0.0/18` | 各区域 VPC 从这个 /18 中划分，不能与堡垒机 VPC 重叠 |
@@ -109,7 +109,7 @@ cp deploy/config.env.example deploy/config.env    # 填写 ACCOUNT_ID、CONSOLE_
 | `EBS_KMS_KEY_ALIAS` | 空 | 根盘加密使用您自己的 KMS 密钥 |
 | `USER_DATA_FILE` | 空 | 每台实例启动时执行的脚本 |
 | `INSTANCE_PROFILE_ROLE` | 空 | 挂到 GPU 实例上的 IAM 角色 |
-| `ALLOWED_FAMILIES` | `auto` | IAM 允许申请和预留的机型；`auto` 为 `INSTANCE_TYPES` 用到的系列 |
+| `ALLOWED_FAMILIES` | `all` | IAM 允许申请和预留的机型：`all` 为全部 GPU 和加速机型系列，`auto` 为 `INSTANCE_TYPES` 用到的系列，也可写通配清单 |
 | `PERMISSIONS_BOUNDARY` | 空 | 所有角色的权限边界 |
 | `EXTRA_TAGS` | 空 | 加到新建资源和实例上的标签，用于分账 |
 | `LOG_RETENTION_DAYS` | `30` | CloudWatch Logs 保留天数 |
@@ -129,7 +129,8 @@ cp deploy/config.env.example deploy/config.env    # 填写 ACCOUNT_ID、CONSOLE_
 ## 安全
 
 - 每个组件有独立的 IAM 角色，运行时不使用部署者的权限。
-- 实例申请函数只能按 `ALLOWED_FAMILIES` 放行的机型，使用本平台的私有子网、安全组和启动模板启动实例，镜像限 Amazon 的，或本账号
+- 实例申请函数只能按 `ALLOWED_FAMILIES` 放行的机型（默认全部 GPU 和加速机型，可设 `auto` 收紧），使用本平台的私有子网、
+  安全组和启动模板启动实例，镜像限 Amazon 的，或本账号
   打了 `app=gpu-hunter` 标签的，不能带公网 IP，不能使用 IMDSv1，也不能改平台的全局设置、机型目录和操作记录。
 - EC2 权限分两个角色。控制器能建和取消容量预留（放行机型，每个 1 台），能终止本平台的实例（只用于释放未确认的超额实例），
   不能改启动模板；控制台能释放实例、改本平台的启动模板、申请 EC2 vCPU 配额，不能建预留。

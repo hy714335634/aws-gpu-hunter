@@ -27,7 +27,7 @@ import templates
 log = logging.getLogger("api")
 STATUSES = ("running", "paused", "satisfied", "cancelled", "expired")
 PRIORITIES = (1, 2, 3)
-LAUNCHABLE = ("g*.*", "p*.*", "trn*.*", "inf*.*", "dl*.*")   # IAM 默认允许的机型，写法同 StringLike
+LAUNCHABLE = ("g*.*", "p*.*", "trn*.*", "inf*.*", "dl*.*")   # IAM 默认放行的机型，写法同 StringLike，和 deploy/lib.sh 一致
 INSTANCE_ID = re.compile(r"^i-[0-9a-f]{8,17}$")
 _session = {"connected": False, "identity": None, "checks": [], "mode": "local"}
 _cache, _cache_lock = {}, threading.Lock()
@@ -826,9 +826,9 @@ def get_catalog(query):
 
 def check_family(itype, families):
     if not any(fnmatch.fnmatchcase(itype, pattern) for pattern in families):
-        raise Bad(f"{itype} 没有被 IAM 放行（当前放行 {' '.join(families)}）。控制台不能修改 IAM："
-                  f"在 deploy/config.env 的 INSTANCE_TYPES 里加上它，再用您自己的管理员权限运行 "
-                  f"./deploy/01-iam.sh --apply 和 ./deploy/05-seed.sh --apply")
+        raise Bad(f"{itype} 没有被 IAM 放行（当前放行 {' '.join(families)}）。控制台不能修改 IAM：在部署用的配置文件里把 "
+                  f"ALLOWED_FAMILIES 设为 all（全部 GPU 和加速机型）或加上它的系列，再用您自己的管理员权限运行 "
+                  f"./deploy/01-iam.sh --apply 和 ./deploy/05-seed.sh --apply（部署时带了 --config 的，这里也要带上）")
 
 
 def add_types(body, actor):

@@ -78,12 +78,19 @@ class DeployConfigTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("jq"), "needs jq")
     def test_optional_settings(self):
-        self.assertEqual(self.options(), ["no", "g7e.* g7.*", "", "22", "{}"])
+        self.assertEqual(self.options(), ["no", "g*.* p*.* trn*.* inf*.* dl*.*", "", "22", "{}"])
         nat, families, cidrs, ports, tags = self.options(
-            'INSTANCE_TYPES="g7e.48xlarge,t3.micro"\nNAT_GATEWAY=YES\nBASTION_CIDR="10.1.0.5,10.2.0.0/24"\n'
+            'ALLOWED_FAMILIES=auto\nINSTANCE_TYPES="g7e.48xlarge,t3.micro"\nNAT_GATEWAY=YES\nBASTION_CIDR="10.1.0.5,10.2.0.0/24"\n'
             'BASTION_PORTS="22 8888"\nEXTRA_TAGS="team=ai, env = 生产,note=a=b"\n')
         self.assertEqual((nat, families, cidrs, ports), ("yes", "g7e.* t3.*", "10.1.0.5/32 10.2.0.0/24 ", "22 8888"))
         self.assertEqual(json.loads(tags), {"team": "ai", "env": "生产", "note": "a=b"})
+        # 默认放行全部加速机型（和控制台的 LAUNCHABLE 一致），INSTANCE_TYPES 里超出范围的机型单独补上
+        self.assertEqual(self.options('INSTANCE_TYPES="t3.micro g7e.12xlarge"\n')[1],
+                         "g*.* p*.* trn*.* inf*.* dl*.* t3.micro")
+        sys.path.insert(0, str(ROOT / "tests"))
+        import fakes  # noqa: F401
+        import api
+        self.assertEqual(tuple(self.options()[1].split()), api.LAUNCHABLE)
         # 自己填的放行清单只补缺的那个机型，不扩大到整个系列
         self.assertEqual(self.options('ALLOWED_FAMILIES="g7e.*"\n')[1], "g7e.* g7.48xlarge")
 
@@ -208,7 +215,8 @@ class RolePolicyTest(unittest.TestCase):
             stub.write_text(AWS_STUB, encoding="utf-8")
             stub.chmod(0o755)
             config = pathlib.Path(tmp) / "config.env"
-            config.write_text('ACCOUNT_ID=222222222222\nINSTANCE_PROFILE_ROLE=gpu-app\nEBS_KMS_KEY_ALIAS=alias/gpu-ebs\n'
+            # 权限测试用收紧的 auto：检查限定条件确实跟着放行清单走
+            config.write_text('ACCOUNT_ID=222222222222\nALLOWED_FAMILIES=auto\nINSTANCE_PROFILE_ROLE=gpu-app\nEBS_KMS_KEY_ALIAS=alias/gpu-ebs\n'
                               'NOTIFY_TOPIC_ARNS=arn:aws:sns:us-east-1:222222222222:ops\n'
                               'CONSOLE_OPERATOR_ARNS=arn:aws:iam::222222222222:role/ops\n', encoding="utf-8")
             env = dict(os.environ, PATH=f"{tmp}{os.pathsep}{os.environ['PATH']}", POLICY_DIR=tmp)

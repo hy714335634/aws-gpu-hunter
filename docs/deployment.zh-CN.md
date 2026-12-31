@@ -99,15 +99,12 @@ CloudShell 无法访问 GitHub 时，在本机执行 `./deploy/bundle.sh`，再�
 
 ### 新增机型
 
-IAM 只放行 `ALLOWED_FAMILIES` 中的机型系列，默认是 `INSTANCE_TYPES` 用到的系列。平台任何组件都不能修改 IAM，所以控制台
-无法自行放宽：
+默认（`ALLOWED_FAMILIES=all`）放行全部 GPU 和加速机型系列（`g*`、`p*`、`trn*`、`inf*`、`dl*`），这些系列的任意规格都可以在
+控制台“机型与区域”页直接添加。`INSTANCE_TYPES` 只决定部署后目录里预先放哪些机型。新系列可能需要单独的 vCPU 配额。
 
-- 已放行系列的其他规格（例如在 `g7e.48xlarge` 之外加 `g7e.24xlarge`）：在控制台“机型与区域”页直接添加。
-- 新系列：把机型加进 `INSTANCE_TYPES`，用管理员凭证执行 `./deploy/01-iam.sh --apply` 和 `./deploy/05-seed.sh --apply`，
-  其余部署保持不变。新系列可能需要单独的 vCPU 配额。
-
-希望以后在控制台直接添加任意 GPU 机型时，部署时提前列出系列，例如 `ALLOWED_FAMILIES="g*.* p*.*"`，实例申请函数即可启动
-这些系列的任何机型。
+如需收紧实例申请函数的启动范围，设为 `ALLOWED_FAMILIES=auto`（只放行 `INSTANCE_TYPES` 用到的系列）或写通配清单。平台任何
+组件都不能修改 IAM：之后要放行新系列时，修改 `ALLOWED_FAMILIES`，用管理员凭证执行 `./deploy/01-iam.sh --apply` 和
+`./deploy/05-seed.sh --apply`（部署时带了 `--config` 的，这里也要带上）。
 
 ## 控制台
 
@@ -151,8 +148,7 @@ aws ssm put-parameter --region <控制面区域> --name /gpu-hunter/webhook-url 
 
 从收紧 IAM 权限之前部署的版本升级时：
 
-- `ALLOWED_FAMILIES` 现在默认只含 `INSTANCE_TYPES` 用到的系列。`config.env` 若是从旧样例复制的，里面还列着全部 GPU 系列，
-  请清空或改成需要的系列。
+- `ALLOWED_FAMILIES` 默认为 `all`。默认值还是 `auto` 时写的 `config.env` 里仍是 `auto`，要在控制台添加任意 GPU 机型请改为 `all`。
 - 控制台里选过名称不以 `gpu-hunter-` 开头的通知主题时，把它加进 `NOTIFY_TOPIC_ARNS`。
 - 运行本机控制台前，把您的 IAM 角色写进 `CONSOLE_OPERATOR_ARNS`。
 - 自定义 AMI 和它的快照打上 `app=gpu-hunter` 标签。

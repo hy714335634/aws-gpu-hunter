@@ -114,16 +114,14 @@ platform stops working. With `EBS_KMS_KEY_ALIAS`, the launcher role also gets us
 
 ### Adding instance types
 
-IAM allows only the instance families in `ALLOWED_FAMILIES`, by default those of `INSTANCE_TYPES`. No part of the platform
-can change IAM, so the console cannot widen this itself:
+By default (`ALLOWED_FAMILIES=all`) IAM allows every GPU and accelerator family (`g*`, `p*`, `trn*`, `inf*`, `dl*`), so
+add any of their sizes on the console's instance types page. `INSTANCE_TYPES` only sets what the catalog contains after
+deployment. A new family may need its own vCPU quota.
 
-- Another size of an allowed family (for example `g7e.24xlarge` next to `g7e.48xlarge`): add it on the console's
-  instance types page.
-- A new family: add the type to `INSTANCE_TYPES`, then run `./deploy/01-iam.sh --apply` and `./deploy/05-seed.sh --apply`
-  with administrator credentials. The rest of the deployment stays as it is. The new family may need its own vCPU quota.
-
-To add any GPU type from the console without touching IAM later, list the families up front, for example
-`ALLOWED_FAMILIES="g*.* p*.*"`. The launcher can then start any of them.
+To narrow what the launcher can start, set `ALLOWED_FAMILIES=auto` (only the families of `INSTANCE_TYPES`) or list
+patterns. No part of the platform can change IAM: to allow another family later, edit `ALLOWED_FAMILIES` and run
+`./deploy/01-iam.sh --apply` and `./deploy/05-seed.sh --apply` with administrator credentials (add `--config` if the
+deployment used it).
 
 ## Console
 
@@ -178,8 +176,8 @@ role gains permission to terminate unconfirmed surplus instances.
 
 When upgrading a deployment made before the narrower IAM policies:
 
-- `ALLOWED_FAMILIES` now defaults to the families of `INSTANCE_TYPES`. If your `config.env` was copied from the old example,
-  it still lists every GPU family; empty it, or list the families you want.
+- `ALLOWED_FAMILIES` defaults to `all`. A `config.env` written while the default was `auto` still says `auto`; change it to
+  `all` if you want to add any GPU type from the console.
 - A notification topic chosen in the console that is not named `gpu-hunter-*` must be added to `NOTIFY_TOPIC_ARNS`.
 - Add your IAM role to `CONSOLE_OPERATOR_ARNS` before running the local console.
 - Tag custom AMIs and their snapshots `app=gpu-hunter`.

@@ -10,6 +10,8 @@ APP="gpu-hunter"
 TABLE_NAME="gpu-hunter"
 PARALLEL="${PARALLEL:-6}"
 BASTION_RULE="gpu-hunter bastion"   # 安全组规则说明，重跑时只动带这个说明的规则
+# ALLOWED_FAMILIES=all 时放行的 GPU 和加速机型系列，和 src/console/api.py 的 LAUNCHABLE 一致（测试里校验）
+ACCEL_FAMILIES="g*.* p*.* trn*.* inf*.* dl*.*"
 
 # 33 个商业分区区域（不含受损的 me-central-1、me-south-1）
 ALL_REGIONS="us-east-1 us-east-2 us-west-1 us-west-2 ca-central-1 ca-west-1 mx-central-1 sa-east-1 sa-west-1 \
@@ -138,8 +140,9 @@ load_options() {
   BASTION_USER="${BASTION_USER:-ec2-user}"
   BASTION_HOST="${BASTION_HOST:-auto}"
   [ "$BASTION_HOST" != auto ] || BASTION_HOST=$(bastion_cidrs | sed -n 's#/32$##p' | sed -n '1p')
-  # IAM 允许申请和预留的机型（写法同 StringLike）。auto 只放行 INSTANCE_TYPES 用到的系列
-  explicit="${ALLOWED_FAMILIES:-auto}"; [ "$explicit" != auto ] || explicit=""
+  # IAM 允许申请和预留的机型（写法同 StringLike）。all（默认）放行全部加速机型系列，auto 只放行 INSTANCE_TYPES 用到的系列
+  explicit="${ALLOWED_FAMILIES:-all}"
+  case "$explicit" in all) explicit="$ACCEL_FAMILIES" ;; auto) explicit="" ;; esac
   fams="${explicit//,/ }"
   set -f
   for p in $fams; do matches "$p" '^[a-z0-9*?.-]+$' || die "ALLOWED_FAMILIES 不合法: $p"; done
