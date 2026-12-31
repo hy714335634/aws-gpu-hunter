@@ -1,12 +1,15 @@
-"""数据变多后轮询不变慢：终止节点归档、历史和日志按需读、过去小时的统计缓存、模板清单落表、传输压缩。"""
+"""数据变多后轮询不变慢、记录也不缺：终止节点归档、历史和日志按需读并能取全、统计缓存、模板清单落表、传输压缩。"""
+import datetime
 import gzip
 import http.client
 import json
 import os
 import pathlib
 import threading
+import time
 import unittest
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import boto3
@@ -173,6 +176,98 @@ class OnDemandTest(Console):
         self.assertEqual((store.get_request(rid)["held"][E], store.get_request(rid)["remaining"][E]), (2, 2))
         self.assertEqual([store.get_node(i)["overflow"]["state"] for i in ids], ["released", "released", "pending", "pending"])
         self.assertEqual(len([e for e in store.request_events(rid) if "释放了" in e["message"]]), 2)
+
+
+class HistoryTest(Console):
+    """历史再多，进行中的不漏，其余能一次取全。"""
+
+    def listed(self, **query):
+        out = self.call("GET", "requests", query={k: [v] for k, v in query.items()})
+        return [r["request_id"] for r in out["requests"]], out["truncated"]
+
+    def test_paused_requests_stay_listed_however_long_the_history_is(self):
+        fakes.request("r-paused", need={E: 1}, created="2026-01-01T00:00:00Z", status="paused")
+        fakes.request("r-running", need={fakes.G: 1}, created="2026-01-02T00:00:00Z")
+        for i in range(5):
+            fakes.request(f"r-done{i}", created=f"2026-02-0{i + 1}T00:00:00Z", status="cancelled")
+        with patch.object(api, "REQUEST_HISTORY", 3):
+            self.assertEqual(self.listed(), (["r-done4", "r-done3", "r-done2", "r-running", "r-paused"], 3))
+            ids, truncated = self.listed(all="1")
+            self.assertEqual((len(ids), truncated), (7, 0))
+        # 只有那个很早的暂停任务在用这个机型，删机型要拦下
+        self.assertIn("r-paused", self.call("DELETE", f"catalog/{E}", expect=409)["error"])
+
+    def test_terminated_nodes_beyond_the_first_batch_can_be_loaded(self):
+        for i in range(4):
+            self.node(f"i-000000000000000{i}a", hours_ago=10 - i, stopped_after=1)
+        fleet.retire()
+        api.invalidate()
+        with patch.object(api, "NODE_HISTORY", 2):
+            out = self.call("GET", "nodes", query={"gone": ["1"]})
+            self.assertEqual((sorted(n["instance_id"][-2:] for n in out["nodes"]), out["truncated"]), (["2a", "3a"], 2))
+            out = self.call("GET", "nodes", query={"gone": ["1"], "all": ["1"]})
+            self.assertEqual((len(out["nodes"]), out["truncated"]), (4, 0))
+
+    def test_events_and_audit_log_can_be_loaded_in_full(self):
+        rid = self.call("POST", "requests", {"owner": "alice", "items": {E: 1}}, expect=201)["request_id"]
+        for i in range(5):
+            time.sleep(0.002)   # 时间戳到毫秒，错开才有确定的顺序
+            store.event("info", f"事件 {i}", rid)
+            store.audit("bob", f"操作 {i}")
+        with patch.object(api, "EVENT_HISTORY", 3), patch.object(api, "AUDIT_HISTORY", 2):
+            out = self.call("GET", f"requests/{rid}")
+            self.assertEqual(([e["message"] for e in out["events"]], out["truncated"]), (["事件 4", "事件 3", "事件 2"], 3))
+            out = self.call("GET", f"requests/{rid}", query={"all": ["1"]})
+            self.assertEqual((sum(e["message"].startswith("事件") for e in out["events"]), out["truncated"]), (5, 0))
+            out = self.call("GET", "audit")
+            self.assertEqual(([e["action"] for e in out["entries"]], out["truncated"]), (["操作 4", "操作 3"], 2))
+            out = self.call("GET", "audit", query={"all": ["1"]})
+            self.assertEqual((sum(e["action"].startswith("操作") for e in out["entries"]), out["truncated"]), (5, 0))
+
+    def test_bulk_operations_are_recorded_in_full(self):
+        ids = ", ".join(f"i-{n:017x}" for n in range(100))
+        store.audit("bob", "释放节点", ids)
+        store.event("info", ids, "r1")
+        self.assertEqual((store.audit_list()[0]["target"], store.request_events("r1")[0]["message"]), (ids, ids))
+
+    def test_quota_history_reads_every_page(self):
+        pages = [[{"Status": "APPROVED", "DesiredValue": 96.0,
+                   "Created": datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)}],
+                 [{"Status": "PENDING", "DesiredValue": 192.0,
+                   "Created": datetime.datetime(2026, 2, 1, tzinfo=datetime.timezone.utc)}]]
+
+        def history(self, ServiceCode, QuotaCode, NextToken=None):
+            page = int(NextToken or 0)
+            return dict({"RequestedQuotas": pages[page]}, **({"NextToken": str(page + 1)} if page + 1 < len(pages) else {}))
+        with patch.object(fakes.FakeQuotas, "list_requested_service_quota_change_history_by_quota", history):
+            out = self.call("GET", "quotas/us-east-1/history", query={"code": ["L-DB2E81BA"]})
+        self.assertEqual([r["value"] for r in out["requests"]], [192, 96])   # 新的在前
+
+    def test_platform_topics_are_found_among_many(self):
+        sns = boto3.client("sns", region_name="us-east-1")
+        for i in range(120):
+            sns.create_topic(Name=f"aaa-{i:03d}")
+        mine = sns.create_topic(Name="gpu-hunter-notify")["TopicArn"]
+        store.update("SETTINGS", "GLOBAL", {"allowed_topics": []})
+        api.invalidate()
+        self.assertEqual(len(self.call("GET", "sns/topics")["topics"]), 121)
+        store.update("SETTINGS", "GLOBAL", {"allowed_topics": [mine.rsplit(":", 1)[0] + ":gpu-hunter-*"]})
+        api.invalidate()
+        self.assertEqual([t["arn"] for t in self.call("GET", "sns/topics")["topics"]], [mine])
+
+    def test_reconcile_checks_every_untagged_node_by_id(self):
+        for n in range(205):   # 过滤条件一次最多 200 个值，多出来的不能当成已终止
+            self.node(f"i-{n:017x}")
+        fleet.reconcile()
+        self.assertEqual({n["state"] for n in store.nodes()}, {"running"})
+
+    def test_ec2_queries_follow_empty_pages(self):
+        pages = iter([{"Reservations": [], "NextToken": "a"},
+                      {"Reservations": [{"Instances": [{"InstanceId": "i-1"}]}]}])
+        tokens = []
+        ec2 = SimpleNamespace(describe_instances=lambda **kw: tokens.append(kw.get("NextToken")) or next(pages))
+        self.assertEqual(awsx.instances(ec2, Filters=[]), [{"InstanceId": "i-1"}])
+        self.assertEqual(tokens, [None, "a"])
 
 
 class CompressionTest(unittest.TestCase):

@@ -55,19 +55,12 @@ def reconcile(now=None, only=None):
     def fetch(name):
         ec2 = awsx.client("ec2", name, control=True)
         try:
-            found, kwargs = [], {"Filters": deployment.filters()}
-            while True:
-                resp = ec2.describe_instances(**kwargs)
-                found += [i for r in resp["Reservations"] for i in r["Instances"] if deployment.mine(i)]
-                if not resp.get("NextToken"):
-                    break
-                kwargs["NextToken"] = resp["NextToken"]
+            found = [i for i in awsx.instances(ec2, Filters=deployment.filters()) if deployment.mine(i)]
             seen = {i["InstanceId"] for i in found}
             missing = [n["instance_id"] for n in nodes.values()
                        if n["region"] == name and n["state"] != "terminated" and n["instance_id"] not in seen]
-            if missing:  # 标签被改掉的实例按 ID 再查一次
-                resp = ec2.describe_instances(Filters=[{"Name": "instance-id", "Values": missing[:200]}])
-                found += [i for r in resp["Reservations"] for i in r["Instances"]]
+            for start in range(0, len(missing), 200):  # 标签被改掉的实例按 ID 再查一次，过滤条件一次最多 200 个值
+                found += awsx.instances(ec2, Filters=[{"Name": "instance-id", "Values": missing[start:start + 200]}])
             return name, found, ec2
         except (ClientError, BotoCoreError) as err:
             log.warning("reconcile %s failed: %s", name, err)

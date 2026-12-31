@@ -422,8 +422,7 @@ class Tick:
         return "committed"
 
     def describe(self, **kwargs):
-        resp = self.read_ec2.describe_instances(**kwargs)
-        return [i for r in resp.get("Reservations", []) for i in r.get("Instances", [])]
+        return awsx.instances(self.read_ec2, **kwargs)
 
     def node(self, instance, itype, request):
         price = (self.catalog.get(itype, {}).get("prices") or {}).get(self.region)

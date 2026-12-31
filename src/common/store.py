@@ -23,16 +23,16 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 
-from boto3.dynamodb.conditions import Key
+from boto3.dynamodb.conditions import Attr, Key
 from botocore.exceptions import ClientError
 
 import awsx
 import deployment
 
 EVENT_TTL = 30 * 24 * 3600
+TEXT_LIMIT = 4000   # 事件和操作记录的长度上限，要列得下一次批量操作涉及的实例
 AUDIT_TTL = 180 * 24 * 3600
 OPEN_STATUS = ("running", "paused")
-_pair = ThreadPoolExecutor(max_workers=4, thread_name_prefix="list")
 _gets = ThreadPoolExecutor(max_workers=8, thread_name_prefix="get")
 
 
@@ -105,9 +105,8 @@ def get_many(keys):
 
 def warm():
     """读取线程各自建连接，空闲久了下一次要重新握手。控制台定时调一下。"""
-    for pool, count in ((_gets, 8), (_pair, 4)):
-        for _ in range(count):
-            pool.submit(get, "SETTINGS", "GLOBAL", False)
+    for _ in range(8):
+        _gets.submit(get, "SETTINGS", "GLOBAL", False)
 
 
 def _query(kwargs, limit=None):
@@ -132,11 +131,13 @@ def query(pk, prefix=None, between=None, newest_first=False, limit=None, consist
     return _query(kwargs, limit)
 
 
-def query_index(gsi1pk, newest_first=False, limit=None, since=None):
+def query_index(gsi1pk, newest_first=False, limit=None, since=None, where=None):
     condition = Key("gsi1pk").eq(gsi1pk)
     if since:
         condition &= Key("gsi1sk").gte(since)
     kwargs = {"IndexName": "gsi1", "KeyConditionExpression": condition, "ScanIndexForward": not newest_first}
+    if where is not None:
+        kwargs["FilterExpression"] = where   # 过滤在读出之后，所以要翻页翻到够数或翻完
     if limit:
         kwargs["Limit"] = limit
     return _query(kwargs, limit)
@@ -247,10 +248,14 @@ def active_requests():
     return query_index("ACTIVE")
 
 
-def list_requests(limit=200):
-    done = _pair.submit(query_index, "REQ", newest_first=True, limit=limit)
-    items = query_index("ACTIVE") + done.result()
-    return sorted(items, key=lambda i: i["gsi1sk"], reverse=True)
+def paused_requests():
+    """暂停中的任务。它们和已结束的任务在同一个索引分区里，翻完所有页，历史再多也不会漏。"""
+    return query_index("REQ", where=Attr("status").eq("paused"))
+
+
+def done_requests(limit=None):
+    """不在进行中的任务（含暂停的），按提交时间倒序；limit 为 None 取全部。"""
+    return query_index("REQ", newest_first=True, limit=limit)
 
 
 def set_status(rid, new_status, allowed_from, extra=None):
@@ -423,13 +428,14 @@ def node_item(node):
     return dict(node, pk=f"NODE#{iid}", sk="NODE", gsi1pk="NODE", gsi1sk=f"{node['launched_at']}#{iid}")
 
 
-def nodes(limit=2000):
-    """未归档的节点：运行中、启动中、停止、释放中的，和刚终止还没归档的。轮询只读这些。"""
-    return query_index("NODE", newest_first=True, limit=limit)
+def nodes():
+    """未归档的节点：运行中、启动中、停止、释放中的，和刚终止还没归档的。轮询只读这些。
+    不设上限：少读一台就可能漏掉核对、闲置检测和费用。"""
+    return query_index("NODE", newest_first=True)
 
 
-def gone_nodes(since=None, limit=2000):
-    """已归档的（终止了的）节点，按终止时间倒序；since 只取这个时间以后终止的。"""
+def gone_nodes(since=None, limit=None):
+    """已归档的（终止了的）节点，按终止时间倒序；since 只取这个时间以后终止的，limit 为 None 取全部。"""
     return query_index("NODE#GONE", newest_first=True, limit=limit, since=since)
 
 
@@ -501,7 +507,7 @@ def reservations():
 
 
 def done_reservations():
-    return query_index("RESV#DONE", newest_first=True, limit=2000)
+    return query_index("RESV#DONE", newest_first=True)
 
 
 def archive_reservation(item):
@@ -530,7 +536,7 @@ def update_reservation(iid, fields, expect=None):
 def event(level, message, rid=None, name=None):
     ts = time.time()
     put({"pk": req_pk(rid) if rid else "SYS", "sk": f"EVT#{ts:017.3f}#{name or '-'}#{secrets.token_hex(2)}",
-         "gsi1pk": "EVT", "gsi1sk": f"{ts:017.3f}", "at": iso(ts), "level": level, "message": message[:600],
+         "gsi1pk": "EVT", "gsi1sk": f"{ts:017.3f}", "at": iso(ts), "level": level, "message": message[:TEXT_LIMIT],
          "region": name or "", "request_id": rid or "", "ttl": int(ts) + EVENT_TTL})
 
 
@@ -571,7 +577,7 @@ def stats_of_hour(hour):
 def audit(actor, action, target="", detail=""):
     ts = time.time()
     put({"pk": "AUDIT", "sk": f"{ts:017.3f}#{secrets.token_hex(3)}", "at": iso(ts), "actor": actor or "unknown",
-         "action": action, "target": target[:200], "detail": detail[:800], "ttl": int(ts) + AUDIT_TTL})
+         "action": action, "target": target[:TEXT_LIMIT], "detail": detail[:TEXT_LIMIT], "ttl": int(ts) + AUDIT_TTL})
 
 
 def audit_list(limit=200):
@@ -632,6 +638,11 @@ def set_weight(name, itype, value, only_missing=False):
     _retry_conflict(lambda: _table().update_item(
         Key=key, UpdateExpression=expression, ExpressionAttributeNames={"#w": "weights", "#t": itype},
         ExpressionAttributeValues={":v": num(value)}))
+
+
+def set_missing_weights(itype, weights):
+    """{区域: 权重}，只补没有的。各区域并行写，机型多、区域多时不用排队等往返。"""
+    list(_gets.map(lambda item: set_weight(item[0], itype, item[1], only_missing=True), weights.items()))
 
 
 def add_launched(name, itype, increment, count):

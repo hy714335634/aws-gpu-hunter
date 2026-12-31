@@ -149,8 +149,8 @@ class FakeEC2:
 
     # ---- 容量预留（语义按文档和实测：偏好 open 的运行实例不能改指向；定向预留只收指向它的实例）
     def _usage(self):
-        for cr in self.reservations.values():
-            used = sum(1 for i in self.instances.values() if i.get("CapacityReservationId") == cr["CapacityReservationId"])
+        for cr in list(self.reservations.values()):   # 多个线程同时建预留时字典在变
+            used = sum(1 for i in list(self.instances.values()) if i.get("CapacityReservationId") == cr["CapacityReservationId"])
             cr["AvailableInstanceCount"] = cr["TotalInstanceCount"] - used
 
     def _leave(self, iid):
@@ -161,10 +161,10 @@ class FakeEC2:
     def _cover(self):
         """开放匹配的预留自动收下匹配的运行实例。"""
         self._usage()
-        for cr in self.reservations.values():
+        for cr in list(self.reservations.values()):
             if cr["State"] != "active" or cr["InstanceMatchCriteria"] != "open":
                 continue
-            for inst in self.instances.values():
+            for inst in list(self.instances.values()):
                 if cr["AvailableInstanceCount"] <= 0:
                     break
                 spec = inst.get("CapacityReservationSpecification") or {}

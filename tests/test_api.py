@@ -214,6 +214,20 @@ class ApiTest(unittest.TestCase):
         data = self.call("GET", path)["versions"][0]["data"]
         self.assertEqual((data["gpu_probe"], data["user_data"], data["key_name"]), (False, "", "gpu-hunter"))
 
+    def test_refreshing_types_only_fills_in_missing_weights(self):
+        self.call("PATCH", "regions/us-east-1", {"weights": {E: 0.11}})
+        store.update("REGION#us-west-2", "CONFIG", {"weights": {}})
+        out = self.call("POST", "catalog", {"types": [E, "p5.48xlarge"]})
+        self.assertTrue(all(t["ok"] for t in out["types"].values()), out)
+        self.assertEqual(float(store.region("us-east-1")["weights"][E]), 0.11)
+        self.assertGreater(float(store.region("us-west-2")["weights"][E]), 0)
+
+    def test_export_still_imports_after_a_type_is_deleted(self):
+        self.call("DELETE", f"catalog/{fakes.G}")
+        exported = self.call("GET", "export")
+        self.assertNotIn(fakes.G, exported["regions"]["us-east-1"]["weights"])
+        self.assertEqual(self.call("POST", "import", {"config": exported})["errors"], [])
+
     def test_add_instance_type_discovers_offerings_and_prices(self):
         out = self.call("POST", "catalog", {"types": ["p5.48xlarge"]})
         self.assertEqual(out["types"]["p5.48xlarge"]["regions"], 2)

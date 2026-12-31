@@ -34,6 +34,7 @@ input:disabled,select:disabled{background:var(--soft);color:var(--ink3)}
 .row.end{justify-content:flex-end}
 .row.between{justify-content:space-between}
 .grow{flex:1 1 auto;min-width:0}
+.more{margin:0;padding:10px 14px;border-top:1px solid var(--line)}
 .stack{display:flex;flex-direction:column;gap:14px}
 
 .btn{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line2);background:#fff;border-radius:7px;padding:6px 12px;cursor:pointer;white-space:nowrap;line-height:1.4}

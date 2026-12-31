@@ -126,6 +126,21 @@ def client(service, region, control=False, config=None):
         return hit[1]
 
 
+def paginate(call, key, **kwargs):
+    """按 NextToken 翻完所有页，返回 key 下的全部条目。EC2 带过滤条件时某一页可能是空的，不能只看第一页。"""
+    found = []
+    while True:
+        resp = call(**kwargs)
+        found += resp.get(key, [])
+        if not resp.get("NextToken"):
+            return found
+        kwargs["NextToken"] = resp["NextToken"]
+
+
+def instances(ec2, **kwargs):
+    return [i for r in paginate(ec2.describe_instances, "Reservations", **kwargs) for i in r.get("Instances", [])]
+
+
 def _accept_gzip(request, **_):
     request.headers["Accept-Encoding"] = "gzip"
 

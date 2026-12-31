@@ -72,13 +72,19 @@ def region_view(config):
 
 def export():
     types = store.catalog()
+    regions = {}
+    for config in sorted(store.regions(), key=lambda c: c["region"]):
+        if config.get("vpc_id") or config.get("weights"):
+            view = region_view(config)
+            # 删掉的机型在区域配置里还留着权重（加回来时沿用）；导出里带上它们，这份文件就导不回来
+            view["weights"] = {t: w for t, w in view["weights"].items() if t in types}
+            regions[config["region"]] = view
     return {
         "format": FORMAT, "version": 1, "exported_at": store.iso(), "_readme": README,
         "settings": settings_view(store.settings()),
         "instance_types": {t: {"enabled": i.get("enabled", True), "ami": i.get("ami") or ""}
                            for t, i in sorted(types.items())},
-        "regions": {c["region"]: region_view(c) for c in sorted(store.regions(), key=lambda c: c["region"])
-                    if c.get("vpc_id") or c.get("weights")},
+        "regions": regions,
     }
 
 

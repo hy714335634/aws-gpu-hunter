@@ -169,9 +169,8 @@ def discover(types, note_errors=None):
             "added_at": old.get("added_at") or store.iso(),
         })
         store.put(item)
-        for name in names:
-            if name in offered:
-                weight = initial_weight(scores.get(name, 3), len(offered[name]))
-                store.set_weight(name, itype, Decimal(str(weight)), only_missing=True)
+        store.set_missing_weights(itype, {
+            name: Decimal(str(initial_weight(scores.get(name, 3), len(offered[name]))))
+            for name in names if name in offered})
         summary[itype] = {"ok": True, "regions": len(offered), "priced": len(prices), "vcpus": spec["vcpus"]}
     return summary

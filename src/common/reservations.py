@@ -69,14 +69,14 @@ def cancel(iid, actor):
 
 def find_tagged(ec2, iid):
     """给这台实例建过、还活着的预留。建成功但没来得及记下时靠它找回。"""
-    found = ec2.describe_capacity_reservations(
-        Filters=[{"Name": "tag:gpu-hunter:instance", "Values": [iid]}]).get("CapacityReservations", [])
+    found = awsx.paginate(ec2.describe_capacity_reservations, "CapacityReservations",
+                          Filters=[{"Name": "tag:gpu-hunter:instance", "Values": [iid]}])
     return [c for c in found if c.get("State") in LIVE_STATES]
 
 
 def _describe(ec2, ids):
     try:
-        return ec2.describe_capacity_reservations(CapacityReservationIds=list(ids)).get("CapacityReservations", [])
+        return awsx.paginate(ec2.describe_capacity_reservations, "CapacityReservations", CapacityReservationIds=list(ids))
     except ClientError as err:
         if not err.response["Error"]["Code"].startswith("InvalidCapacityReservationId"):
             raise

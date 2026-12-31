@@ -104,9 +104,10 @@
 
   /* ---------- 接口 ---------- */
   function key() { return sessionStorage.getItem("gh-key") || ""; }
-  function api(method, path, body) {
+  /* background：要跑很久、又没有先改页面的写操作，期间别的页面照常轮询 */
+  function api(method, path, body, background) {
     var write = method !== "GET" && path !== "preflight";
-    if (write) { forget(); S.writing++; }
+    if (write) { forget(); if (!background) S.writing++; }
     return fetch("api/" + path, { method: method, headers: { "x-gpu-token": key(), "x-gpu-actor": encodeURIComponent(store.get("actor", "")), "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined })
       .then(function (r) {
         return r.json().catch(function () { return {}; }).then(function (data) {
@@ -115,7 +116,7 @@
           if (!r.ok) throw new Error(data.error || ("请求失败 " + r.status));
           return data;
         });
-      }).finally(function () { if (write) { S.writing--; forget(); } });
+      }).finally(function () { if (write) { if (!background) S.writing--; forget(); } });
   }
 
   /* ---------- 页面数据：切换时先显示上次读到的，再刷新 ---------- */
@@ -166,6 +167,33 @@
     });
   }
   function refreshNow() { S.lastLoad = 0; S.lastSummary = 0; tick(); }
+  /* 接口一次最多 size 个：分批依次提交，各批结果里的数组拼接、对象合并。中途出错时说明前面处理了多少 */
+  function inBatches(list, size, send) {
+    var merged = {}, done = 0;
+    function next() {
+      var part = list.slice(done, done + size);
+      if (!part.length) return Promise.resolve(merged);
+      return send(part).then(function (d) {
+        Object.keys(d).forEach(function (k) {
+          var v = d[k];
+          merged[k] = Array.isArray(v) ? (merged[k] || []).concat(v) : v && typeof v === "object" ? Object.assign(merged[k] || {}, v) : v;
+        });
+        done += part.length;
+        return next();
+      }, function (e) {
+        if (done && !e.silent) e.message = "前 " + done + " 个已提交，之后出错：" + e.message;
+        throw e;
+      });
+    }
+    return next();
+  }
+  /* 列表只给了一部分时说清楚，并能一次取全 */
+  function moreRows(text, load) {
+    return h("div", { class: "row more" }, h("span", { class: "hint grow" }, text),
+      btn("加载全部", function (e) { e.currentTarget.disabled = true; e.currentTarget.classList.add("busy"); load(); }, "small"));
+  }
+  /* 页面上的选项改了要取的数据：丢掉旧的缓存，马上重读 */
+  function reload(name, arg) { delete S.data[viewKey(name, arg)]; refreshNow(); }
   /* 操作先按预期结果改页面，接口返回后以服务端为准；失败时重新读取还原 */
   function preview(change) { if (S.frame && S.frame.patch) S.frame.patch(change); }
   function patchNodes(ids, change) {
@@ -335,7 +363,9 @@
       .then(function (yes) {
         if (!yes) return;
         var ids = live.map(function (n) { return n.instance_id; });
-        var sent = api("POST", "nodes/release", { ids: ids, confirm: ids.length, cancel_reservation: held.length > 0 && drop.checked });
+        var sent = inBatches(ids, 100, function (part) {
+          return api("POST", "nodes/release", { ids: part, confirm: part.length, cancel_reservation: held.length > 0 && drop.checked });
+        });
         patchNodes(ids, function (n) { n.state = "shutting-down"; });
         act(button, sent, function (d) {
           var failed = Object.keys(d.failed || {});
@@ -344,8 +374,8 @@
       });
   }
   function assign(list) {
-    var who = h("input", { value: list.length === 1 ? list[0].assignee || "" : "", placeholder: "同事姓名或团队" });
-    var note = h("input", { value: list.length === 1 ? list[0].note || "" : "", placeholder: "用途、归还时间等" });
+    var who = h("input", { value: list.length === 1 ? list[0].assignee || "" : "", placeholder: "同事姓名或团队", maxlength: 200 });
+    var note = h("input", { value: list.length === 1 ? list[0].note || "" : "", placeholder: "用途、归还时间等", maxlength: 200 });
     ask({ title: "分配 " + list.length + " 台实例", confirm: "保存", keepTyped: true,
       body: h("div", { class: "stack" }, h("label", { class: "field" }, h("span", {}, "使用人"), who), h("label", { class: "field" }, h("span", {}, "备注"), note)) })
       .then(function (yes) {
@@ -367,7 +397,7 @@
   function keep(list, button) {
     var ids = list.filter(extraPending).map(function (n) { return n.instance_id; });
     if (!ids.length) return toast("所选节点没有待确认的超额实例", true);
-    var sent = api("POST", "nodes/confirm", { ids: ids });
+    var sent = inBatches(ids, 100, function (part) { return api("POST", "nodes/confirm", { ids: part }); });
     patchNodes(ids, function (n) { n.overflow = Object.assign({}, n.overflow, { state: "kept", by: store.get("actor", "") || "未署名" }); });
     act(button, sent, function (d) {
       toast("已确认保留 " + d.confirmed.length + " 台" + (d.skipped.length ? "；" + d.skipped.length + " 台已在释放中" : ""), d.skipped.length > 0);
@@ -514,7 +544,7 @@
       .then(function (yes) {
         if (!yes) return;
         var ids = ok.map(function (n) { return n.instance_id; });
-        var sent = api("POST", "nodes/reserve", { ids: ids, days: Number(days) });
+        var sent = inBatches(ids, 100, function (part) { return api("POST", "nodes/reserve", { ids: part, days: Number(days) }); });
         patchNodes(ids, function (n) { n.reservation = { state: "queued", step: 0, days: Number(days), price_hour: n.price_hour }; });
         sent.then(function (d) {
           var skipped = Object.keys(d.skipped || {});
@@ -530,7 +560,7 @@
       .then(function (yes) {
         if (!yes) return;
         var ids = have.map(function (n) { return n.instance_id; });
-        var sent = api("POST", "nodes/unreserve", { ids: ids });
+        var sent = inBatches(ids, 100, function (part) { return api("POST", "nodes/unreserve", { ids: part }); });
         patchNodes(ids, function (n) { n.reservation = Object.assign({}, n.reservation, { cancel_requested: true }); });
         sent.then(function () { toast("已提交取消"); }).catch(fail).finally(refreshNow);
       });
@@ -594,7 +624,7 @@
     load: function () { return api("GET", "overview"); },
     mount: function (root) {
       var parts = { figures: h("dl", { class: "figures" }), alerts: h("div"), matrix: h("div"), requests: h("div"), events: h("div"), chart: h("div") };
-      var only = store.get("matrixOnly", true), sort = store.get("matrixSort", "activity"), last = null;
+      var only = store.get("matrixOnly", true), sort = store.get("matrixSort", "activity"), last = null, allAlerts = false;
       var tools = [segmented([["activity", "按活跃度"], ["weight", "按权重"], ["name", "按名称"]], sort, function (v) { sort = v; store.set("matrixSort", v); draw(); }, "排序"),
         h("label", { class: "row" }, h("input", { type: "checkbox", checked: only, onchange: function (e) { only = e.target.checked; store.set("matrixOnly", only); draw(); } }), "仅显示支持的区域")];
       var legend = h("div", { class: "legend", style: { padding: "8px 14px 12px" } }, [["var(--a-tint)", "容量不足，持续重试"], ["var(--ok-tint)", "已开通"], ["var(--warn-tint)", "配额或限流"], ["var(--bad-tint)", "配置错误"], ["#fff", "空闲"]].map(function (x) {
@@ -612,13 +642,16 @@
             k.idle != null && k.nodes ? figure("GPU 闲置", k.idle, k.idle ? money(k.idle_hourly) + "/小时" : "台") : null,
             k.reserved ? figure("容量预留", k.reserved, k.reserved_unused ? k.reserved_unused + " 个空置" : "个") : null,
             figure("进行中任务", k.active, k.waiting ? "尚缺 " + k.waiting + " 台" : ""), figure("区域循环", k.loops, "个活动"), figure("近 24 小时请求", k.attempts_24h.toLocaleString(), "开通 " + k.launched_24h + " 台" + (k.throttled_24h ? "，限流 " + k.throttled_24h + " 次" : "")));
-          fill(parts.alerts, alerts(d.problems));
+          fill(parts.alerts, alerts(allAlerts ? d.problems : d.problems.slice(0, 20)), d.problems.length > 20 ? h("div", { class: "row end" },
+            btn(allAlerts ? "收起提醒" : "展开全部 " + d.problems.length + " 条提醒", function () { allAlerts = !allAlerts; draw(); }, "ghost small")) : null);
           drawMatrix(d);
           fill(parts.requests, d.requests.length ? h("div", { class: "tw" }, h("table", {}, h("tbody", {}, d.requests.map(function (r) {
             return h("tr", { class: "click", onclick: function (e) { rowGo(e, "requests/" + r.request_id); } }, h("td", {}, pri(r.priority)),
               h("td", {}, h("a", { href: "#/requests/" + r.request_id, class: "mono" }, r.request_id), h("span", { class: "sub" }, r.owner + (r.title ? " · " + r.title : ""))),
               h("td", { class: "grow" }, Object.keys(r.need).map(function (t) { return progress(r, t); })), h("td", { class: "num" }, ago(r.created_at)));
-          })))) : h("div", { class: "empty" }, "现在没有进行中的任务。", btn("新建任务", newRequest, "primary", "plus")));
+          })))) : h("div", { class: "empty" }, "现在没有进行中的任务。", btn("新建任务", newRequest, "primary", "plus")),
+            k.active > d.requests.length ? h("p", { class: "hint more" }, "这里列出前 " + d.requests.length + " 个，另有 " + (k.active - d.requests.length) + " 个在",
+              h("a", { href: "#/requests" }, "任务页"), "。") : null);
           fill(parts.events, timeline(d.events, true));
           fill(parts.chart, chart(d.series, parts.chart.clientWidth));
         });
@@ -704,7 +737,7 @@
   /* ================================================================ 任务列表 */
   var requestsView = {
     title: "任务", poll: 5000,
-    load: function () { return api("GET", "requests"); },
+    load: function () { return api("GET", "requests" + (S.cache.requests && S.cache.requests.all ? "?all=1" : "")); },
     mount: function (root) {
       var ui = S.cache.requests || (S.cache.requests = { status: "open", q: "", sort: "created" });
       var table = h("div"), count = h("span", { class: "hint" }), last = null;
@@ -730,7 +763,9 @@
         count.textContent = list.length + " 个任务";
         keepScroll(root, function () {
           fill(table, list.length ? h("div", { class: "tw" }, h("table", {}, h("thead", {}, h("tr", {}, ["优先级", "任务", "申请人", "进度", "区域", "排队", "状态", "提交", ""].map(function (c) { return h("th", {}, c); }))),
-            h("tbody", {}, list.map(row)))) : h("div", { class: "empty" }, last.requests.length ? "没有符合条件的任务。" : "尚无任务。提交后各区域自动开始申请。", btn("新建任务", newRequest, "primary", "plus")));
+            h("tbody", {}, list.map(row)))) : h("div", { class: "empty" }, last.requests.length ? "没有符合条件的任务。" : "尚无任务。提交后各区域自动开始申请。", btn("新建任务", newRequest, "primary", "plus")),
+            /* 进行中和暂停的总是全的，只有看历史时才需要说明 */
+            last.truncated && ui.status !== "open" ? moreRows("已结束的任务只列出最近 " + last.truncated + " 个，搜索和筛选也只在这些里找。", function () { ui.all = true; reload("requests"); }) : null);
         });
       }
       function row(r) {
@@ -761,7 +796,7 @@
   /* ================================================================ 任务详情 */
   var requestView = {
     title: "任务详情", poll: 4000,
-    load: function () { return api("GET", "requests/" + encodeURIComponent(S.arg)); },
+    load: function () { return api("GET", "requests/" + encodeURIComponent(S.arg) + (S.cache.allEvents === S.arg ? "?all=1" : "")); },
     mount: function (root) {
       var parts = { head: h("div"), bars: h("div"), board: h("div"), nodes: h("div"), events: h("div") }, only = "all", last = null;
       var filter = segmented([["all", "全部区域"], ["active", "活跃"], ["problem", "有问题"]], only, function (v) { only = v; draw(); }, "区域筛选");
@@ -787,7 +822,7 @@
           })));
           board(d);
           fill(parts.nodes, d.nodes.length ? nodeTable(d.nodes) : h("div", { class: "empty" }, "尚未开通实例。开通后这里显示 IP、登录命令和费用。"));
-          fill(parts.events, timeline(d.events));
+          fill(parts.events, timeline(d.events), d.truncated ? moreRows("只列出最近 " + d.truncated + " 条事件。", function () { S.cache.allEvents = r.request_id; reload("request", r.request_id); }) : null);
         });
       }
       function board(d) {
@@ -831,7 +866,7 @@
       var price = h("input", { type: "number", min: 0, step: 0.01, value: r.max_price || "", placeholder: "不限" });
       var interval = h("input", { type: "number", min: 1, max: 600, value: r.interval_seconds || "", placeholder: "默认" });
       var expire = h("input", { type: "number", min: 0, max: 720, value: "", placeholder: r.expires_at ? "保持 " + clock(r.expires_at) : "不过期" });
-      var title = h("input", { value: r.title || "" });
+      var title = h("input", { value: r.title || "", maxlength: 80 });
       var scope = regionPicker(cat, r.regions);
       var save = btn("保存", function (e) {
         var body = { priority: Number(prio.value), max_price: price.value || null, interval_seconds: interval.value || null, title: title.value, regions: scope.value() };
@@ -930,7 +965,7 @@
   function showsGone(state) { return state === "terminated" || state === "all"; }
   var nodesView = {
     title: "节点", poll: 5000,
-    load: function () { return api("GET", "nodes" + (S.cache.nodes && showsGone(S.cache.nodes.state) ? "?gone=1" : "")); },
+    load: function () { var ui = S.cache.nodes; return api("GET", "nodes" + (ui && showsGone(ui.state) ? "?gone=1" + (ui.all ? "&all=1" : "") : "")); },
     mount: function (root) {
       var ui = S.cache.nodes || (S.cache.nodes = { state: "live", q: "", region: "", type: "", owner: "", sort: "launched_at", dir: -1, sel: {} });
       if (S.arg === "idle" || S.arg === "reserved" || S.arg === "extra") ui.state = S.arg;
@@ -1026,11 +1061,12 @@
             btn("创建容量预留", function () { if (!picked.length) return toast("请先选择节点", true); reserve(picked); }, "", "lock"),
             picked.some(function (n) { return holding(n.reservation); }) ? btn("取消预留", function () { unreserve(picked); }) : null,
             btn("释放", function (e) { if (!picked.length) return toast("请先选择节点", true); release(picked, e.currentTarget); }, "danger", "power"));
-          if (!list.length) return fill(table, h("div", { class: "empty" }, !last.nodes.length ? "尚无节点。任务开通的实例显示在这里。" : ui.state === "idle" ? "没有闲置的实例。" : ui.state === "reserved" ? "尚无容量预留。可在节点列表中点击“创建容量预留”。" : "没有符合条件的节点。"));
+          var older = showsGone(ui.state) && last.truncated ? moreRows("已终止的节点只列出最近 " + last.truncated + " 台，搜索、台数和费用也只算这些。", function () { ui.all = true; reload("nodes"); }) : null;
+          if (!list.length) return fill(table, h("div", { class: "empty" }, !last.nodes.length ? "尚无节点。任务开通的实例显示在这里。" : ui.state === "idle" ? "没有闲置的实例。" : ui.state === "reserved" ? "尚无容量预留。可在节点列表中点击“创建容量预留”。" : "没有符合条件的节点。"), older);
           var all = h("input", { type: "checkbox", "aria-label": "全选", checked: picked.length === list.length, indeterminate: picked.length > 0 && picked.length < list.length, onchange: function (e) { list.forEach(function (n) { if (e.target.checked) ui.sel[n.instance_id] = true; else delete ui.sel[n.instance_id]; }); draw(); } });
           fill(table, h("div", { class: "tw" }, h("table", { class: "nodes" }, h("thead", {}, h("tr", {}, h("th", {}, all), h("th", {}, sortBy("节点", "state"), " · ", sortBy("机型", "instance_type"), " · ", sortBy("区域", "region")),
             h("th", {}, sortBy("私网 IP", "private_ip"), " / 登录"), h("th", {}, "GPU"), h("th", {}, "容量预留"), h("th", { class: "num" }, sortBy("运行", "hours"), " / ", sortBy("费用", "cost")),
-            h("th", {}, sortBy("使用人", "assignee"), " / ", sortBy("申请人", "owner")), h("th", {}))), h("tbody", {}, list.map(row)))));
+            h("th", {}, sortBy("使用人", "assignee"), " / ", sortBy("申请人", "owner")), h("th", {}))), h("tbody", {}, list.map(row)))), older);
         });
         var open = $("drawer");
         if (open.open && open.dataset.node) {
@@ -1055,21 +1091,42 @@
     mount: function (root) {
       var typesBox = h("div"), matrixBox = h("div"), dirty = {}, last = null, only = true;
       var add = h("input", { placeholder: "例如 p5.48xlarge，多个用空格分开", style: { width: "260px" }, "aria-label": "要添加的机型" });
+      /* 接口一次最多查 10 个机型，多了分批查 */
+      function discover(names, button, done) {
+        var finished = 0;
+        toast(names.length > 10 ? names.length + " 个机型分批查询，需要几分钟，期间可以切到其他页面" : "正在查询各区域的可用区和价格，需要十几秒");
+        act(button, inBatches(names, 10, function (part) {
+          return api("POST", "catalog", { types: part }, true).then(function (d) {
+            finished += part.length;
+            if (finished < names.length) toast("已查询 " + finished + " / " + names.length + " 个机型");
+            return d;
+          });
+        }), function (d) {
+          var unreachable = d.unreachable.filter(function (r, i, all) { return all.indexOf(r) === i; });
+          if (unreachable.length) toast("这些区域查询失败：" + unreachable.join("、"), true);
+          done(d.types);
+        }).finally(refreshNow);   // 中途出错时前几批已经生效
+      }
       function addTypes(e) {
         var names = add.value.split(/[\s,，]+/).filter(Boolean);
         if (!names.length) return add.focus();
-        toast("正在查询各区域的可用区和价格，需要十几秒");
-        act(e.currentTarget, api("POST", "catalog", { types: names }), function (d) {
-          Object.keys(d.types).forEach(function (t) { var x = d.types[t]; toast(x.ok ? t + "：" + x.regions + " 个区域支持" : t + "：" + x.error, !x.ok); });
-          if (d.unreachable.length) toast("这些区域查询失败：" + d.unreachable.join("、"), true);
-          add.value = ""; refreshNow();
+        discover(names, e.currentTarget, function (types) {
+          Object.keys(types).forEach(function (t) { var x = types[t]; toast(x.ok ? t + "：" + x.regions + " 个区域支持" : t + "：" + x.error, !x.ok); });
+          add.value = "";
+        });
+      }
+      function refreshTypes(names, button) {
+        discover(names, button, function (types) {
+          var failed = Object.keys(types).filter(function (t) { return !types[t].ok; });
+          failed.forEach(function (t) { toast(t + "：" + types[t].error, true); });
+          if (failed.length < Object.keys(types).length) toast("已刷新 " + (names.length === 1 ? names[0] + " " : Object.keys(types).length - failed.length + " 个机型") + "的支持区域和价格");
         });
       }
       add.addEventListener("keydown", function (e) { if (e.key === "Enter" && !e.isComposing) addTypes({ currentTarget: null }); });
       var save = h("div", { class: "savebar", hidden: true });
       fill(root, panel("机型", h("div", { class: "toolbar" }, add, btn("添加机型", addTypes, "primary", "plus"), btn("全部刷新", function (e) {
           if (!last || !last.types.length) return;
-          act(e.currentTarget, api("POST", "catalog", { types: last.types.map(function (t) { return t.type; }).slice(0, 10) }), function () { toast("已刷新支持区域和价格"); refreshNow(); });
+          refreshTypes(last.types.map(function (t) { return t.type; }), e.currentTarget);
         }, "", "refresh")), typesBox),
         h("section", { class: "panel" }, h("header", {}, h("h2", {}, "区域和优先级权重"), h("label", { class: "row" }, h("input", { type: "checkbox", checked: only, onchange: function (e) { only = e.target.checked; drawMatrix(); } }), "仅显示支持的区域"),
           h("span", { class: "hint" }, "权重 0 到 1，每开通一台增加 1 ÷ 支持该机型的区域数；超出需求时，权重低的区域先释放。")), matrixBox, save));
@@ -1083,7 +1140,7 @@
               h("td", {}, t.vcpus + " / " + t.memory_gib + " GiB"), h("td", {}, t.region_count),
               h("td", {}, t.price_min ? money(t.price_min) + (t.price_max !== t.price_min ? " – " + money(t.price_max) : "") : "—"),
               h("td", {}, h("button", { type: "button", class: "btn ghost small", onclick: function () { editAmi(t); } }, t.ami || "用模板的镜像")),
-              h("td", {}, iconBtn("refresh", "重新查询 " + t.type, function (e) { act(e.currentTarget, api("POST", "catalog", { types: [t.type] }), function () { toast("已刷新 " + t.type); refreshNow(); }); }),
+              h("td", {}, iconBtn("refresh", "重新查询 " + t.type, function (e) { refreshTypes([t.type], e.currentTarget); }),
                 iconBtn("x", "删除 " + t.type, function () {
                   ask({ title: "从目录删除 " + t.type, danger: true, confirm: "删除", body: h("p", {}, "只删除目录项，不影响已经开通的实例。有进行中任务时不能删。") })
                     .then(function (yes) { if (yes) act(null, api("DELETE", "catalog/" + t.type), function () { toast("已删除"); refreshNow(); }); });
@@ -1146,7 +1203,7 @@
             return r.templates.map(function (t) {
               var chosen = r.selected.id === t.id;
               var options = [["", "不使用"], ["$Default", "默认版本（v" + t.default_version + "）"], ["$Latest", "最新版本（v" + t.latest_version + "）"]];
-              for (var v = t.latest_version; v >= Math.max(1, t.latest_version - 20); v--) options.push([String(v), "固定 v" + v]);
+              for (var v = t.latest_version; v >= 1; v--) options.push([String(v), "固定 v" + v]);
               return h("tr", {}, h("td", { class: "mono" }, r.region), h("td", {}, t.name, h("span", { class: "sub mono" }, t.id)), h("td", {}, "v" + t.default_version), h("td", {}, "v" + t.latest_version),
                 h("td", {}, select(options, chosen ? r.selected.version : "", function (value) {
                   if (!value) { draw(); return toast("换用其他模板时，在那个模板上选版本", true); }  // 没生效，下拉框换回原值
@@ -1288,7 +1345,7 @@
   /* ================================================================ 设置 */
   var settingsView = {
     title: "设置", poll: 0, keep: false,
-    load: function () { return Promise.all([api("GET", "settings"), api("GET", "audit")]); },
+    load: function () { return Promise.all([api("GET", "settings"), api("GET", "audit" + (S.cache.allAudit ? "?all=1" : ""))]); },
     mount: function (root) {
       var boxes = { run: h("div", { class: "body stack" }), idle: h("div", { class: "body stack" }), notify: h("div", { class: "body stack" }), io: h("div", { class: "body stack" }), conn: h("div", { class: "body stack" }), audit: h("div") };
       fill(root, h("div", { class: "split" }, h("div", { class: "stack" }, panel("运行参数", null, boxes.run), panel("GPU 闲置检测", null, boxes.idle), panel("通知", null, boxes.notify), panel("导入和导出配置", null, boxes.io)),
@@ -1410,7 +1467,8 @@
       }
       function auditTable(a) {
         fill(boxes.audit, a.entries.length ? h("div", { class: "tw", style: { maxHeight: "520px" } }, h("table", {}, h("thead", {}, h("tr", {}, ["时间", "操作人", "操作"].map(function (x) { return h("th", {}, x); }))),
-          h("tbody", {}, a.entries.map(function (e) { return h("tr", {}, h("td", {}, clock(e.at)), h("td", {}, e.actor), h("td", { class: "wrap" }, e.action, h("span", { class: "sub mono" }, [e.target, e.detail].filter(Boolean).join(" · ")))); })))) : h("div", { class: "empty" }, "还没有操作记录。"));
+          h("tbody", {}, a.entries.map(function (e) { return h("tr", {}, h("td", {}, clock(e.at)), h("td", {}, e.actor), h("td", { class: "wrap" }, e.action, h("span", { class: "sub mono" }, [e.target, e.detail].filter(Boolean).join(" · ")))); })))) : h("div", { class: "empty" }, "还没有操作记录。"),
+          a.truncated ? moreRows("只列出最近 " + a.truncated + " 条。", function () { S.cache.allAudit = true; api("GET", "audit?all=1").then(auditTable, fail); }) : null);
       }
       return { update: function (res) {
         settings = res[0];

@@ -37,6 +37,11 @@ _created = {}                 # 任务 ID → 创建时间（不会变）
 _seen, _keepalive = [0.0], []
 KEEPALIVE_SECONDS = 40        # 空闲的连接会被断开，重新握手要多花一秒左右；0 表示不保活
 TEMPLATE_STALE = 600          # 启动模板清单超过这么久，先用旧的，后台更新
+# 列表默认只给最近这么多条历史，可以一次取全（?all=1）；有更早的没给时，返回的 truncated 是给了多少条，页面据此说明。
+# 进行中和暂停的任务、未终止的节点总是全给
+REQUEST_HISTORY, NODE_HISTORY, EVENT_HISTORY, AUDIT_HISTORY = 200, 2000, 100, 200
+TOPIC_COUNTS = 100            # 通知主题全部列出，订阅数只查这么多个
+IMAGE_LOOKUPS = 20            # 模板版本里最多查这么多个不同镜像的名称
 _background = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bg")
 READERS = 12
 _readers = ThreadPoolExecutor(max_workers=READERS, thread_name_prefix="read")
@@ -201,7 +206,7 @@ def warm_up():
     """读取线程各自建 DynamoDB 客户端和 TLS 连接要一两秒，连上后先在后台做掉。"""
     for _ in range(READERS):
         _readers.submit(store.get, "SETTINGS", "GLOBAL", False)
-    store.warm()   # 并行按键读取和任务列表用的是另外两组线程
+    store.warm()   # 并行按键读写用的是另一组线程
 
 
 def start_keepalive():
@@ -237,9 +242,9 @@ def nodes_():
     return cached("nodes", store.nodes)
 
 
-def gone_(since=None, ttl=30):
+def gone_(since=None, limit=None, ttl=30):
     """归档节点很少变化，缓存久一些；控制台里的写入照样让它失效。"""
-    return cached(f"gone:{since or 'all'}", lambda: store.gone_nodes(since=since), ttl=ttl)
+    return cached(f"gone:{since or 'all'}:{limit or 'all'}", lambda: store.gone_nodes(since=since, limit=limit), ttl=ttl)
 
 
 def recent_gone_():
@@ -277,8 +282,18 @@ def reservations_():
     return cached("reservations", lambda: {r["instance_id"]: r for r in store.reservations()})
 
 
-def requests_():
-    return cached("requests", lambda: _remember(store.list_requests()), ttl=2)
+def paused_():
+    return cached("paused", store.paused_requests, ttl=30)
+
+
+def requests_(everything=False):
+    """任务列表：进行中和暂停的全部给，已结束的默认只给最近的。返回 (任务, truncated)。"""
+    recent, active, older = gather(
+        lambda: cached("requests", lambda: store.done_requests(REQUEST_HISTORY + 1), ttl=2), active_,
+        (lambda: cached("requests:all", store.done_requests, ttl=30)) if everything else paused_)
+    truncated = 0 if everything or len(recent) <= REQUEST_HISTORY else REQUEST_HISTORY
+    merged = {r["request_id"]: r for r in older + recent[:REQUEST_HISTORY] + active}   # 重复的以后面（读得更勤）的为准
+    return _remember(sorted(merged.values(), key=lambda r: r["created_at"], reverse=True)), truncated
 
 
 def active_():
@@ -292,6 +307,10 @@ def _remember(requests):
 
 
 # ---------------------------------------------------------------- 小工具
+def wants_all(query):
+    return (query.get("all") or [""])[0] == "1"
+
+
 def clean(item):
     return {k: v for k, v in item.items() if k not in ("pk", "sk", "gsi1pk", "gsi1sk", "ttl")}
 
@@ -559,7 +578,7 @@ def overview(query):
                 "idle": len(idling) if conf["enabled"] else None, "idle_hourly": idle_hourly,
                 "reserved": len(reserved), "reserved_unused": len(unused)},
         "series": [{"hour": h, "types": series.get(h, {})} for h in hours],
-        "matrix": matrix, "problems": problems[:20],
+        "matrix": matrix, "problems": problems,
         "requests": [request_view(r, queue_positions(requests)) for r in running][:20],
         "events": [clean(e) for e in events],
     }
@@ -575,9 +594,9 @@ def summary(query):
 
 # ---------------------------------------------------------------- 任务
 def list_requests(query):
-    requests, = gather(requests_)
+    requests, truncated = requests_(wants_all(query))
     queue = queue_positions(requests)
-    return {"requests": [request_view(r, queue) for r in requests]}
+    return {"requests": [request_view(r, queue) for r in requests], "truncated": truncated}
 
 
 def preflight(body):
@@ -652,11 +671,13 @@ def get_meta(rid):
     return meta
 
 
-def request_detail(rid):
+def request_detail(rid, query=None):
+    everything = wants_all(query or {})
     created = _created.get(rid) or get_meta(rid)["created_at"]
     meta, configs, catalog, lives, regional, current, archived, requests, events = gather(
         lambda: get_meta(rid), regions_, catalog_, live_, lambda: store.query(store.req_pk(rid), prefix="RGN#"),
-        nodes_, lambda: gone_(since=created[:19]), active_, lambda: store.request_events(rid))
+        nodes_, lambda: gone_(since=created[:19]), active_,
+        lambda: store.request_events(rid, limit=None if everything else EVENT_HISTORY + 1))
     now = store.now()
     mine = {i["region"]: i for i in regional}
     allowed = meta.get("regions") or ["*"]
@@ -671,8 +692,9 @@ def request_detail(rid):
     nodes = [node_view(n, catalog, now) for n in current + [n for n in archived if n["instance_id"] not in seen]
              if n.get("request_id") == rid]
     queue = queue_positions(requests)
-    return {"request": request_view(meta, queue), "regions": rows, "nodes": nodes,
-            "events": [clean(e) for e in events], "now": store.iso(now)}
+    truncated = 0 if everything or len(events) <= EVENT_HISTORY else EVENT_HISTORY
+    return {"request": request_view(meta, queue), "regions": rows, "nodes": nodes, "truncated": truncated,
+            "events": [clean(e) for e in events[:truncated or None]], "now": store.iso(now)}
 
 
 def update_request(rid, body, actor):
@@ -787,15 +809,19 @@ def quota_room(nodes, catalog, configs, held):
 
 
 def list_nodes(query):
-    """默认只给未终止的节点和还占着预留的；gone=1 时连同归档节点一起给。"""
+    """默认只给未终止的节点和还占着预留的；gone=1 时连同归档节点一起给（默认最近的，all=1 全部）。"""
     now = store.now()
     with_gone = (query.get("gone") or [""])[0] == "1"
+    cap = None if wants_all(query) else NODE_HISTORY + 1
     loaders = [nodes_, catalog_, settings_, reservations_, regions_]
-    raw, catalog, settings, held, configs, *more = gather(*loaders, *([gone_, done_reservations_] if with_gone else []))
-    seen = {n["instance_id"] for n in raw}
     if with_gone:
-        archived, done = more
-        raw = raw + [n for n in archived if n["instance_id"] not in seen]
+        loaders += [lambda: gone_(limit=cap), done_reservations_]
+    raw, catalog, settings, held, configs, *history = gather(*loaders)
+    seen, truncated = {n["instance_id"] for n in raw}, 0
+    if with_gone:
+        archived, done = history
+        truncated = 0 if cap is None or len(archived) <= NODE_HISTORY else NODE_HISTORY
+        raw = raw + [n for n in archived[:truncated or None] if n["instance_id"] not in seen]
         held = dict(done, **held)
     else:
         missing = sorted(i for i, r in held.items() if i not in seen and reservations.holding(r))
@@ -810,7 +836,7 @@ def list_nodes(query):
             item["reserve_quota_ok"] = fits(node)
         nodes.append(item)
     return {"nodes": nodes, "bastion": configio.settings_view(settings)["bastion"], "idle": idle.options(settings),
-            "gone": with_gone, "now": store.iso(now)}
+            "gone": with_gone, "truncated": truncated, "now": store.iso(now)}
 
 
 def node_detail(iid):
@@ -1021,7 +1047,7 @@ def update_type(itype, body, actor):
 def delete_type(itype, actor):
     if itype not in catalog_():
         raise Bad("机型不在目录里", 404)
-    users = [r["request_id"] for r in store.list_requests() if r["status"] in store.OPEN_STATUS and itype in r["need"]]
+    users = [r["request_id"] for r in store.active_requests() + store.paused_requests() if itype in r["need"]]
     if users:
         raise Bad("这些任务还在用它: " + ", ".join(users), 409)
     store.delete(f"TYPE#{itype}", "CATALOG")
@@ -1171,7 +1197,7 @@ def template_versions(name, template_id):
         except (ClientError, BotoCoreError, templates.Invalid) as err:
             return {"error": str(err)[:200]}
 
-    wanted = list(dict.fromkeys(v["data"]["image_id"] for v in found[:10] if v["data"]["image_id"]))
+    wanted = list(dict.fromkeys(v["data"]["image_id"] for v in found if v["data"]["image_id"]))[:IMAGE_LOOKUPS]
     images = dict(zip(wanted, gather(*[lambda image=image: info(image) for image in wanted]))) if wanted else {}
     for version in found:
         version["image"] = images.get(version["data"]["image_id"])
@@ -1285,10 +1311,11 @@ def quota_history(name, query):
         raise Bad("配额代码不合法")
     known_region(name)
     client = awsx.client("service-quotas", name, control=True)
-    found = client.list_requested_service_quota_change_history_by_quota(ServiceCode="ec2", QuotaCode=code)
-    return {"requests": [{"status": r["Status"], "value": r["DesiredValue"], "case": r.get("CaseId", ""),
-                          "at": r["Created"].isoformat() if r.get("Created") else ""}
-                         for r in found.get("RequestedQuotas", [])]}
+    found = awsx.paginate(client.list_requested_service_quota_change_history_by_quota, "RequestedQuotas",
+                          ServiceCode="ec2", QuotaCode=code)
+    rows = [{"status": r["Status"], "value": r["DesiredValue"], "case": r.get("CaseId", ""),
+             "at": r["Created"].isoformat() if r.get("Created") else ""} for r in found]
+    return {"requests": sorted(rows, key=lambda r: r["at"], reverse=True)}
 
 
 def request_quota(name, body, actor):
@@ -1350,17 +1377,13 @@ def sns_topics(query):
             return {"arn": arn, "name": arn.split(":")[-1], "subscriptions": None}
 
     def load():
-        topics, kwargs = [], {}
-        while len(topics) < 200:
-            resp = sns.list_topics(**kwargs)
-            topics += [t["TopicArn"] for t in resp.get("Topics", [])]
-            if not resp.get("NextToken"):
-                break
-            kwargs["NextToken"] = resp["NextToken"]
-        if allowed:
+        topics = [t["TopicArn"] for t in awsx.paginate(sns.list_topics, "Topics")]
+        if allowed:   # 先按放行范围过滤再取数量，账号里主题多时本平台的也不会漏
             topics = [t for t in topics if any(fnmatch.fnmatchcase(t, pattern) for pattern in allowed)]
+        topics = sorted(t for t in topics if not t.endswith(".fifo"))
         with ThreadPoolExecutor(max_workers=8) as pool:
-            return list(pool.map(describe, [a for a in sorted(topics)[:50] if not a.endswith(".fifo")]))
+            counted = list(pool.map(describe, topics[:TOPIC_COUNTS]))
+        return counted + [{"arn": a, "name": a.split(":")[-1], "subscriptions": None} for a in topics[TOPIC_COUNTS:]]
 
     allowed = gather(settings_)[0].get("allowed_topics")
     key = "aws:sns:" + region
@@ -1408,7 +1431,8 @@ def import_config(body, actor):
         except Bad as err:
             errors.append(str(err))
     if errors:
-        return {"valid": False, "errors": errors[:50], "changes": []}
+        rest = [f"另有 {len(errors) - 50} 条错误未列出"] if len(errors) > 50 else []
+        return {"valid": False, "errors": errors[:50] + rest, "changes": []}
     changes = [{"path": p, "old": o, "new": n} for p, o, n in configio.diff(data)]
     skipped = configio.skipped_regions(data, deployed)
     if not body.get("apply"):
@@ -1420,8 +1444,10 @@ def import_config(body, actor):
 
 
 def audit_log(query):
-    entries, = gather(store.audit_list)
-    return {"entries": [clean(e) for e in entries]}
+    everything = wants_all(query)
+    entries, = gather(lambda: store.audit_list(None if everything else AUDIT_HISTORY + 1))
+    truncated = 0 if everything or len(entries) <= AUDIT_HISTORY else AUDIT_HISTORY
+    return {"entries": [clean(e) for e in entries[:truncated or None]], "truncated": truncated}
 
 
 def dispatch_now(actor):
@@ -1455,7 +1481,7 @@ def route(method, parts, query, body, actor):
         if path in GET:
             return 200, GET[path](query)
         if len(parts) == 2 and parts[0] == "requests":
-            return 200, request_detail(parts[1])
+            return 200, request_detail(parts[1], query)
         if len(parts) == 2 and parts[0] == "nodes" and INSTANCE_ID.match(parts[1]):
             return 200, node_detail(parts[1])
         if len(parts) == 3 and parts[0] == "templates":
