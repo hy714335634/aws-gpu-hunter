@@ -6,6 +6,7 @@
 云上模式（GPU_HUNTER_MODE=cloud）：用实例角色，访问令牌取自 SSM /gpu-hunter-<部署 ID>/api-token。
 """
 import argparse
+import gzip
 import hmac
 import json
 import logging
@@ -95,8 +96,14 @@ def make_server(address, token, static_dir, hosts=None, workers=16):
         timeout = 30
 
         def _send(self, status, body, content_type, extra=None):
+            packed = len(body) > 1400 and "gzip" in (self.headers.get("Accept-Encoding") or "")
+            if packed:   # 控制台装在 EC2 上时经 SSM 或堡垒机访问，带宽有限
+                body = gzip.compress(body, 5)
             self.send_response(status)
             self.send_header("Content-Type", content_type)
+            if packed:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")

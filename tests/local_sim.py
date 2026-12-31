@@ -218,6 +218,7 @@ def main():
         fakes.install(sim.aws)
         sim.seed(args.empty)
         api.set_mode("local")
+        api.KEEPALIVE_SECONDS = 0   # moto 的内存后端不是线程安全的，不在后台读
         api.connect(None)
         original = api.handle
 

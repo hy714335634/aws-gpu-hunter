@@ -39,9 +39,9 @@ def weight(node):
 
 
 def _nodes_of(rid, extra_ids):
-    # 索引是最终一致的，刚写入的节点靠 extra_ids 补上；逐个强一致读（一个任务的节点不多，角色不需要批量读权限）
+    # 索引是最终一致的，刚写入的节点靠 extra_ids 补上；并行强一致读（角色不需要批量读权限）
     ids = [n["instance_id"] for n in store.nodes() if n.get("request_id") == rid]
-    return [n for n in (store.get_node(i) for i in dict.fromkeys(ids + list(extra_ids))) if n]
+    return list(store.get_nodes(list(dict.fromkeys(ids + list(extra_ids)))).values())
 
 
 def evaluate(rid, now=None, extra_ids=()):

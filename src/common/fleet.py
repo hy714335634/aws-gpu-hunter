@@ -27,6 +27,23 @@ def node_hours(node, now):
     return max(0.0, (end - epoch(node["launched_at"])) / 3600)
 
 
+def retire(now=None):
+    """已终止的节点归档（含升级前的历史记录），归档节点上已经结束的预留一起挪走。
+    轮询只读未归档的记录，读取量不随历史累积增长。返回归档的节点数。"""
+    now = now or store.now()
+    live = store.nodes()
+    done = [n for n in live if n["state"] == "terminated"]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(store.archive_node, done))
+    alive = {n["instance_id"] for n in live if n["state"] != "terminated"}
+    day_ago = store.iso(now - 86400)   # 失败的预留当天还要在总览上提示
+    stale = [i for i in store.reservations() if i["instance_id"] not in alive and (
+        i.get("state") in ("cancelled", "ended") or i.get("state") == "failed" and i.get("updated_at", "") < day_ago)]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(store.archive_reservation, stale))
+    return len(done)
+
+
 def reconcile(now=None, only=None):
     """按标签核对各区域的实例：更新节点状态，发现平台外被终止的节点，补登记遗漏的实例。"""
     now = now or store.now()
@@ -96,6 +113,8 @@ def adopt(name, instance, claimed_tokens, ec2, now):
     if instance["State"]["Name"] in ("terminated", "shutting-down") or not launched:
         return False
     if now - launched.timestamp() < ADOPT_AFTER_SECONDS or tags.get("gpu-hunter:claim") in claimed_tokens:
+        return False
+    if store.get_node(instance["InstanceId"]):   # 已归档的节点，别覆盖它的记录
         return False
     itype = instance.get("InstanceType", "")
     price = (store.catalog().get(itype, {}).get("prices") or {}).get(name)

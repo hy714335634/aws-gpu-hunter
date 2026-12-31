@@ -307,6 +307,7 @@ def watchdog(now=None):
         moving = {n["region"] for n in store.nodes() if n["state"] in fleet.TRANSITIONAL}
         if moving:
             result["reconciled"] = fleet.reconcile(now, only=moving)
+    result["archived"] = fleet.retire(now)
     if any(c.get("vpc_id") and c.get("quotas_at", "") < store.iso(now - 3600) for c in store.regions()):
         result["quotas"] = fleet.refresh_quotas()
     result["reservations"] = run_reservations(now, monitor=minute % RECONCILE_EVERY_MINUTES == 0)

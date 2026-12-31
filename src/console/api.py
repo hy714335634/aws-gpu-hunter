@@ -33,6 +33,11 @@ INSTANCE_ID = re.compile(r"^i-[0-9a-f]{8,17}$")
 _session = {"connected": False, "identity": None, "checks": [], "mode": "local"}
 _cache, _cache_lock, _gates = {}, threading.Lock(), {}
 _generation = 0
+_created = {}                 # 任务 ID → 创建时间（不会变）
+_seen, _keepalive = [0.0], []
+KEEPALIVE_SECONDS = 40        # 空闲的连接会被断开，重新握手要多花一秒左右；0 表示不保活
+TEMPLATE_STALE = 600          # 启动模板清单超过这么久，先用旧的，后台更新
+_background = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bg")
 READERS = 12
 _readers = ThreadPoolExecutor(max_workers=READERS, thread_name_prefix="read")
 
@@ -138,7 +143,9 @@ def connect(profile=None, role=None):
     invalidate()
     _session.update(connected=connected, identity=identity, checks=checks)
     if connected:
+        _seen[0] = time.time()
         warm_up()
+        start_keepalive()
     return session_view()
 
 
@@ -152,28 +159,34 @@ def session_view():
 
 # ---------------------------------------------------------------- 缓存（多人轮询时少读表）
 def cached(name, load, ttl=3):
-    """ttl 秒内复用。同一份数据同时只读一次；读的过程中有写入，结果不缓存。"""
+    """ttl 秒内复用。同一份数据同时只读一次；读的过程中有写入，结果不缓存；换了连接的旧数据不用。"""
     with _cache_lock:
         gate = _gates.setdefault(name, threading.Lock())
     with gate:
+        source = awsx.generation()
         with _cache_lock:
-            hit, generation = _cache.get(name), _generation
-        if hit and time.time() - hit[0] < ttl:
+            hit, writes = _cache.get(name), _generation
+        if hit and hit[2] == source and time.time() - hit[0] < ttl:
             return hit[1]
         value = load()
         with _cache_lock:
-            if generation == _generation:
-                _cache[name] = (time.time(), value)
+            if writes == _generation:
+                _cache[name] = (time.time(), value, source)
         return value
 
 
 def invalidate(listings=True):
-    """有写入后丢掉缓存。listings=False 时保留 EC2、SNS 的清单：读一遍要跨区域，和表里的写入无关。"""
+    """有写入后丢掉缓存。过去小时的统计和控制台无关，不丢；listings=False 时 EC2、SNS 的清单也保留（读一遍要跨区域）。"""
     global _generation
     with _cache_lock:
         _generation += 1
-        for name in [n for n in _cache if listings or not n.startswith("aws:")]:
+        for name in [n for n in _cache if not n.startswith("stats:") and (listings or not n.startswith("aws:"))]:
             del _cache[name]
+
+
+def each(items, fn):
+    """对每一项并行执行 fn（逐台读写用），返回结果顺序和 items 一致。"""
+    return gather(*[lambda item=item: fn(item) for item in items]) if items else []
 
 
 def gather(*loaders):
@@ -188,16 +201,31 @@ def warm_up():
     """读取线程各自建 DynamoDB 客户端和 TLS 连接要一两秒，连上后先在后台做掉。"""
     for _ in range(READERS):
         _readers.submit(store.get, "SETTINGS", "GLOBAL", False)
-    for _ in range(4):   # 任务列表两路同时查，用的是另一组线程
-        _readers.submit(store.list_requests, 1)
+    store.warm()   # 并行按键读取和任务列表用的是另外两组线程
+
+
+def start_keepalive():
+    """有人在用控制台时，隔一会儿让各线程读一次，保持连接。"""
+    if KEEPALIVE_SECONDS <= 0 or _keepalive:
+        return
+
+    def loop():
+        while True:
+            time.sleep(KEEPALIVE_SECONDS)
+            if _session["connected"] and time.time() - _seen[0] < 1800:
+                warm_up()
+
+    thread = threading.Thread(target=loop, name="keepalive", daemon=True)
+    _keepalive.append(thread)
+    thread.start()
 
 
 def regions_():
-    return cached("regions", lambda: {c["region"]: c for c in store.regions()})
+    return cached("regions", lambda: {c["region"]: c for c in store.regions()}, ttl=10)
 
 
 def catalog_():
-    return cached("catalog", store.catalog)
+    return cached("catalog", store.catalog, ttl=60)
 
 
 def settings_():
@@ -205,7 +233,39 @@ def settings_():
 
 
 def nodes_():
+    """未归档的节点。轮询只读这些，历史再多也不变慢。"""
     return cached("nodes", store.nodes)
+
+
+def gone_(since=None, ttl=30):
+    """归档节点很少变化，缓存久一些；控制台里的写入照样让它失效。"""
+    return cached(f"gone:{since or 'all'}", lambda: store.gone_nodes(since=since), ttl=ttl)
+
+
+def recent_gone_():
+    """最近 24 小时内终止的归档节点，算费用用。起点按整点取，缓存键稳定。"""
+    return gone_(since=store.iso((store.now() - 86400) // 3600 * 3600))
+
+
+def done_reservations_():
+    return cached("resv-done", lambda: {r["instance_id"]: r for r in store.done_reservations()}, ttl=30)
+
+
+def stats_past_():
+    hour = store.stats_hour()
+    with _cache_lock:   # 换了小时，旧的缓存不再用
+        for name in [n for n in _cache if n.startswith("stats:past:") and not n.endswith(hour)]:
+            del _cache[name]
+            _gates.pop(name, None)
+    return cached("stats:past:" + hour, lambda: store.stats_before(hour), ttl=600)
+
+
+def stats_now_():
+    return cached("stats-now", lambda: store.stats_of_hour(store.stats_hour()), ttl=8)
+
+
+def events_():
+    return cached("events", lambda: store.recent_events(30))
 
 
 def live_():
@@ -218,7 +278,17 @@ def reservations_():
 
 
 def requests_():
-    return cached("requests", store.list_requests, ttl=2)
+    return cached("requests", lambda: _remember(store.list_requests()), ttl=2)
+
+
+def active_():
+    """运行中的任务。总览、顶栏和任务详情只需要这些。"""
+    return cached("active", lambda: _remember(store.active_requests()), ttl=2)
+
+
+def _remember(requests):
+    _created.update((r["request_id"], r["created_at"]) for r in requests)
+    return requests
 
 
 # ---------------------------------------------------------------- 小工具
@@ -360,6 +430,8 @@ def request_view(request, queue=None):
 
 def node_view(node, catalog, now):
     item = clean(node)
+    if item.get("probe"):   # 利用率历史只在节点详情里给
+        item["probe"] = {k: v for k, v in item["probe"].items() if k != "history"}
     hours = fleet.node_hours(item, now)
     spec = catalog.get(item["instance_type"], {})
     item.update(hours=round(hours, 3), cost=round(hours * float(item.get("price_hour") or 0), 2),
@@ -381,10 +453,11 @@ def live_view(live, now):
 # ---------------------------------------------------------------- 总览
 def overview(query):
     now = store.now()
-    configs, catalog, lives, raw, requests, stats, settings, held, events = gather(
-        regions_, catalog_, live_, nodes_, requests_, lambda: cached("stats", lambda: store.stats_since(24), ttl=10),
-        settings_, reservations_, lambda: cached("events", lambda: store.recent_events(30)))
-    nodes = [node_view(n, catalog, now) for n in raw]
+    configs, catalog, lives, current, archived, requests, past, this_hour, settings, held, events = gather(
+        regions_, catalog_, live_, nodes_, recent_gone_, active_, stats_past_, stats_now_, settings_, reservations_, events_)
+    stats = past + this_hour
+    seen = {n["instance_id"] for n in current}
+    nodes = [node_view(n, catalog, now) for n in current + [n for n in archived if n["instance_id"] not in seen]]
     alive = [n for n in nodes if n["state"] not in fleet.GONE]
     spend = 0.0
     for node in nodes:
@@ -494,9 +567,8 @@ def overview(query):
 
 def summary(query):
     """顶栏用的几个数，任何页面都在轮询。"""
-    nodes, requests, settings = gather(nodes_, requests_, settings_)
+    nodes, running, settings = gather(nodes_, active_, settings_)
     alive = [n for n in nodes if n["state"] not in fleet.GONE]
-    running = [r for r in requests if r["status"] == "running"]
     return {"nodes": len(alive), "hourly": round(sum(float(n.get("price_hour") or 0) for n in alive), 2),
             "active": len(running), "watchdog_age": store.now() - int(settings.get("watchdog_at") or 0)}
 
@@ -568,8 +640,8 @@ def create_request(body, actor):
     if body.get("key_name"):
         item["key_name"] = str(body["key_name"])[:255]
     store.create_request(item)
-    store.kick("dispatch", request_id=rid)
-    store.audit(actor, "提交任务", rid, ", ".join(f"{t}×{n}" for t, n in need.items()))
+    gather(lambda: store.kick("dispatch", request_id=rid),
+           lambda: store.audit(actor, "提交任务", rid, ", ".join(f"{t}×{n}" for t, n in need.items())))
     return {"request_id": rid, "regions": sum(1 for r in check if r["ok"])}
 
 
@@ -581,9 +653,10 @@ def get_meta(rid):
 
 
 def request_detail(rid):
-    meta, configs, catalog, lives, regional, raw, requests, events = gather(
+    created = _created.get(rid) or get_meta(rid)["created_at"]
+    meta, configs, catalog, lives, regional, current, archived, requests, events = gather(
         lambda: get_meta(rid), regions_, catalog_, live_, lambda: store.query(store.req_pk(rid), prefix="RGN#"),
-        nodes_, requests_, lambda: store.request_events(rid))
+        nodes_, lambda: gone_(since=created[:19]), active_, lambda: store.request_events(rid))
     now = store.now()
     mine = {i["region"]: i for i in regional}
     allowed = meta.get("regions") or ["*"]
@@ -594,17 +667,18 @@ def request_detail(rid):
         rows.append(dict(entry, live=live_view(lives.get(name), now), attempts=own.get("attempts", 0),
                          last_code=own.get("last_code", ""), last_message=own.get("last_message", ""),
                          last_at=own.get("last_at", "")))
-    nodes = [node_view(n, catalog, now) for n in raw if n.get("request_id") == rid]
+    seen = {n["instance_id"] for n in current}
+    nodes = [node_view(n, catalog, now) for n in current + [n for n in archived if n["instance_id"] not in seen]
+             if n.get("request_id") == rid]
     queue = queue_positions(requests)
     return {"request": request_view(meta, queue), "regions": rows, "nodes": nodes,
             "events": [clean(e) for e in events], "now": store.iso(now)}
 
 
 def update_request(rid, body, actor):
-    meta = get_meta(rid)
+    meta, configs, catalog, settings = gather(lambda: get_meta(rid), regions_, catalog_, settings_)
     if meta["status"] not in ("running", "paused", "satisfied"):
         raise Bad("已取消或过期的任务不能修改", 409)
-    configs, catalog, settings = regions_(), catalog_(), settings_()
     fields, notes = {}, []
     if "title" in body:
         fields["title"] = str(body["title"] or "")[:80]
@@ -642,22 +716,23 @@ def update_request(rid, body, actor):
                     raise Bad(f"{itype} 最少 {held} 台（已开通和启动中的不能减）", 409)
             notes.append(f"{itype}→{count}")
         meta = get_meta(rid)
-        if meta["status"] == "satisfied" and any(meta["held"].get(t, 0) < n for t, n in meta["need"].items()):
+        short = any(meta["held"].get(t, 0) < n for t, n in meta["need"].items())
+        if meta["status"] == "satisfied" and short:
             reopened = store.set_status(rid, "running", ("satisfied",)) is not None
-        elif meta["status"] == "running":
+        elif meta["status"] == "running" and not short:
             store.try_satisfy(rid)
         overflow.evaluate(rid)  # 追加台数后，原先超额的可能变成需要的
-    store.kick("dispatch", request_id=rid)
-    store.audit(actor, "修改任务", rid, "; ".join(notes))
-    return {"request": request_view(get_meta(rid)), "reopened": reopened}
+    updated = gather(lambda: get_meta(rid), lambda: store.kick("dispatch", request_id=rid),
+                     lambda: store.audit(actor, "修改任务", rid, "; ".join(notes)))[0]
+    return {"request": request_view(updated), "reopened": reopened}
 
 
 def set_state(rid, action, actor):
-    meta = get_meta(rid)
     if action == "pause":
         updated = store.set_status(rid, "paused", ("running",))
         error = "只有运行中的任务可以暂停"
     elif action == "resume":
+        meta = get_meta(rid)
         if meta.get("expires_at") and store.now() >= int(meta["expires_at"]):
             raise Bad("任务已过有效期，先改有效期再继续", 409)
         updated = store.set_status(rid, "running", ("paused",))
@@ -666,27 +741,31 @@ def set_state(rid, action, actor):
         updated = store.set_status(rid, "cancelled", ("running", "paused"))
         error = "任务已经结束"
     if not updated:
+        get_meta(rid)   # 任务不存在时给 404
         raise Bad(error, 409)
+    label = {"pause": "暂停任务", "resume": "继续任务", "cancel": "取消任务"}[action]
+    writes = [lambda: store.audit(actor, label, rid)]
     if action == "resume":
-        store.kick("dispatch", request_id=rid)
-    store.audit(actor, {"pause": "暂停任务", "resume": "继续任务", "cancel": "取消任务"}[action], rid)
+        writes.append(lambda: store.kick("dispatch", request_id=rid))
+    gather(*writes)
     return {"request": request_view(updated)}
 
 
 def stop_all(actor):
-    paused = [r["request_id"] for r in store.active_requests()
-              if store.set_status(r["request_id"], "paused", ("running",))]
+    active = [r["request_id"] for r in store.active_requests()]
+    done = each(active, lambda rid: store.set_status(rid, "paused", ("running",)))
+    paused = [rid for rid, ok in zip(active, done) if ok]
     store.audit(actor, "全部暂停", "", ", ".join(paused))
     return {"paused": paused}
 
 
 # ---------------------------------------------------------------- 节点
-def reservation_view(item):
+def reservation_view(item, log=False):
     if not item:
         return None
-    return {k: item.get(k) for k in ("state", "step", "days", "reservation_id", "match", "end_at", "message",
-                                     "error_code", "attempts", "next_at", "in_use", "unused_since", "requested_at",
-                                     "requested_by", "active_at", "cancel_requested", "log", "price_hour")}
+    fields = ("state", "step", "days", "reservation_id", "match", "end_at", "message", "error_code", "attempts", "next_at",
+              "in_use", "unused_since", "requested_at", "requested_by", "active_at", "cancel_requested", "price_hour")
+    return {k: item.get(k) for k in fields + (("log",) if log else ())}
 
 
 def quota_room(nodes, catalog, configs, held):
@@ -708,8 +787,20 @@ def quota_room(nodes, catalog, configs, held):
 
 
 def list_nodes(query):
+    """默认只给未终止的节点和还占着预留的；gone=1 时连同归档节点一起给。"""
     now = store.now()
-    raw, catalog, settings, held, configs = gather(nodes_, catalog_, settings_, reservations_, regions_)
+    with_gone = (query.get("gone") or [""])[0] == "1"
+    loaders = [nodes_, catalog_, settings_, reservations_, regions_]
+    raw, catalog, settings, held, configs, *more = gather(*loaders, *([gone_, done_reservations_] if with_gone else []))
+    seen = {n["instance_id"] for n in raw}
+    if with_gone:
+        archived, done = more
+        raw = raw + [n for n in archived if n["instance_id"] not in seen]
+        held = dict(done, **held)
+    else:
+        missing = sorted(i for i, r in held.items() if i not in seen and reservations.holding(r))
+        raw = [n for n in raw if n["state"] != "terminated" or reservations.holding(held.get(n["instance_id"]))]
+        raw += list(store.get_nodes(missing).values()) if missing else []
     fits = quota_room(raw, catalog, configs, held)
     nodes = []
     for node in raw:
@@ -719,7 +810,20 @@ def list_nodes(query):
             item["reserve_quota_ok"] = fits(node)
         nodes.append(item)
     return {"nodes": nodes, "bastion": configio.settings_view(settings)["bastion"], "idle": idle.options(settings),
-            "now": store.iso(now)}
+            "gone": with_gone, "now": store.iso(now)}
+
+
+def node_detail(iid):
+    """节点详情：另带利用率历史和预留日志，列表里不给。"""
+    node, history, held, catalog = gather(lambda: store.get_node(iid), lambda: store.probe_history(iid),
+                                          lambda: store.reservation(iid), catalog_)
+    if not node:
+        raise Bad("节点不存在", 404)
+    item = node_view(node, catalog, store.now())
+    if item.get("probe") is not None:
+        item["probe"]["history"] = history or node["probe"].get("history") or []
+    item["reservation"] = reservation_view(held, log=True)
+    return {"node": item}
 
 
 def node_ids(body):
@@ -730,7 +834,7 @@ def node_ids(body):
 
 
 def platform_nodes(ids):
-    found = {n["instance_id"]: n for n in store.nodes() if n["instance_id"] in ids}
+    found = store.get_nodes(ids)
     missing = sorted(set(ids) - set(found))
     if missing:
         raise Bad("不是本平台管理的节点: " + ", ".join(missing))
@@ -741,35 +845,43 @@ def reserve_nodes(body, actor):
     """逐台登记容量预留请求，交给控制器推进。"""
     ids = node_ids(body)
     days = as_int(body.get("days") or 0, 0, reservations.MAX_DAYS, "有效天数")
-    found, queued, skipped = platform_nodes(ids), [], {}
-    for iid in ids:
-        if found[iid]["state"] != "running":
-            skipped[iid] = "不在运行中"
-        elif overflow.state(found[iid]) == "releasing":
-            skipped[iid] = "超额实例正在释放"
-        elif reservations.request(found[iid], days, actor) is None:
-            skipped[iid] = "已经有进行中或生效的预留"
-        else:
-            queued.append(iid)
-            if overflow.state(found[iid]) == "pending":
-                overflow.confirm(iid, actor)  # 为它建容量预留就是要保留
+    found = platform_nodes(ids)
+
+    def one(iid):   # 返回跳过的原因，None 表示已登记
+        node = found[iid]
+        if node["state"] != "running":
+            return "不在运行中"
+        if overflow.state(node) == "releasing":
+            return "超额实例正在释放"
+        if reservations.request(node, days, actor) is None:
+            return "已经有进行中或生效的预留"
+        if overflow.state(node) == "pending":
+            overflow.confirm(iid, actor)  # 为它建容量预留就是要保留
+        return None
+
+    reasons = each(ids, one)
+    queued = [iid for iid, why in zip(ids, reasons) if not why]
+    skipped = {iid: why for iid, why in zip(ids, reasons) if why}
     if queued:
-        store.kick("reserve", ids=queued)
-        store.audit(actor, "创建容量预留", ", ".join(queued), f"{days} 天后到期" if days else "不设结束时间")
+        gather(lambda: store.kick("reserve", ids=queued),
+               lambda: store.audit(actor, "创建容量预留", ", ".join(queued), f"{days} 天后到期" if days else "不设结束时间"))
     return {"queued": queued, "skipped": skipped}
+
+
+def cancel_followups(cancelled, actor):
+    return [lambda: store.kick("reserve", ids=cancelled), lambda: store.audit(actor, "取消容量预留", ", ".join(cancelled))]
 
 
 def unreserve_nodes(body, actor):
     ids = node_ids(body)
-    cancelled = [iid for iid in ids if reservations.cancel(iid, actor)]
+    cancelled = [iid for iid, item in zip(ids, each(ids, lambda iid: reservations.cancel(iid, actor))) if item]
     if cancelled:
-        store.kick("reserve", ids=cancelled)
-        store.audit(actor, "取消容量预留", ", ".join(cancelled))
+        gather(*cancel_followups(cancelled, actor))
     return {"cancelled": cancelled}
 
 
 def update_node(iid, body, actor):
-    if not INSTANCE_ID.match(iid) or not store.get_node(iid):
+    if not INSTANCE_ID.match(iid):
         raise Bad("节点不存在", 404)
     fields = {}
     for name in ("assignee", "note"):
@@ -777,7 +889,9 @@ def update_node(iid, body, actor):
             fields[name] = str(body[name] or "")[:200]
     if not fields:
         raise Bad("只能改使用人和备注")
-    node = store.update_node(iid, fields)
+    node = store.update_node(iid, fields)   # 节点不存在时返回 None
+    if node is None:
+        raise Bad("节点不存在", 404)
     store.audit(actor, "修改节点", iid, json.dumps(fields, ensure_ascii=False))
     return {"node": clean(node)}
 
@@ -788,34 +902,41 @@ def release_nodes(body, actor):
         raise Bad("要释放的实例 ID 列表不合法")
     if body.get("confirm") != len(ids):
         raise Bad("释放会终止实例且不可恢复，confirm 要等于实例个数")
-    found = {n["instance_id"]: n for n in store.nodes() if n["instance_id"] in ids}
-    missing = sorted(set(ids) - set(found))
-    if missing:
-        raise Bad("不是本平台管理的节点: " + ", ".join(missing))
+    found = platform_nodes(list(dict.fromkeys(ids)))
     by_region = {}
     for node in found.values():
         if node["state"] not in ("terminated", "shutting-down"):
             by_region.setdefault(node["region"], []).append(node["instance_id"])
-    released, failed = [], {}
-    for name, batch in by_region.items():
+
+    def terminate(name):
         try:
-            awsx.client("ec2", name, control=True).terminate_instances(InstanceIds=batch)
+            awsx.client("ec2", name, control=True).terminate_instances(InstanceIds=by_region[name])
         except (ClientError, BotoCoreError) as err:
-            failed[name] = err.response["Error"]["Code"] if isinstance(err, ClientError) else str(err)[:100]
-            continue
-        for iid in batch:
-            store.update_node(iid, {"state": "shutting-down", "released_by": actor, "released_at": store.iso(),
-                                    "terminated_at": store.iso()})
-            if overflow.state(found[iid]) == "pending":
-                overflow.mark_released(found[iid])
-            if found[iid].get("request_id"):
-                store.event("info", f"{actor} 释放了 {iid}（{found[iid]['instance_type']}，{name}）",
-                            found[iid]["request_id"], name)
-        released += batch
-    store.audit(actor, "释放节点", ", ".join(released), json.dumps(failed, ensure_ascii=False) if failed else "")
-    cancelled = []
-    if released and body.get("cancel_reservation"):
-        cancelled = unreserve_nodes({"ids": released}, actor)["cancelled"]
+            return err.response["Error"]["Code"] if isinstance(err, ClientError) else str(err)[:100]
+        return None
+
+    def record(iid):
+        node = found[iid]
+        stamp = store.iso()
+        store.update_node(iid, {"state": "shutting-down", "released_by": actor, "released_at": stamp, "terminated_at": stamp})
+        if overflow.state(node) == "pending":
+            overflow.mark_released(node)
+        if node.get("request_id"):
+            store.event("info", f"{actor} 释放了 {iid}（{node['instance_type']}，{node['region']}）",
+                        node["request_id"], node["region"])
+
+    names = sorted(by_region)
+    errors = each(names, terminate)
+    failed = {name: error for name, error in zip(names, errors) if error}
+    released = [iid for name, error in zip(names, errors) if not error for iid in by_region[name]]
+    dropping = released if body.get("cancel_reservation") else []
+    steps = [lambda iid=iid: record(iid) for iid in released]
+    steps += [lambda iid=iid: reservations.cancel(iid, actor) for iid in dropping]
+    steps.append(lambda: store.audit(actor, "释放节点", ", ".join(released), json.dumps(failed, ensure_ascii=False) if failed else ""))
+    results = gather(*steps)
+    cancelled = [iid for iid, item in zip(dropping, results[len(released):]) if item]
+    if cancelled:
+        gather(*cancel_followups(cancelled, actor))
     return {"released": released, "failed": failed, "cancelled_reservations": cancelled}
 
 
@@ -823,7 +944,7 @@ def confirm_nodes(body, actor):
     """确认保留超出需求的实例。"""
     ids = node_ids(body)
     platform_nodes(ids)
-    confirmed = [iid for iid in ids if overflow.confirm(iid, actor)]
+    confirmed = [iid for iid, ok in zip(ids, each(ids, lambda iid: overflow.confirm(iid, actor))) if ok]
     if confirmed:
         store.audit(actor, "确认保留超额实例", ", ".join(confirmed))
     return {"confirmed": confirmed, "skipped": [iid for iid in ids if iid not in confirmed]}
@@ -831,6 +952,7 @@ def confirm_nodes(body, actor):
 
 def refresh_nodes(actor):
     changed = fleet.reconcile()
+    fleet.retire()
     idle.check(store.nodes())
     return {"changed": changed}
 
@@ -892,8 +1014,7 @@ def update_type(itype, body, actor):
     if "ami" in body:
         fields["ami"] = body["ami"] or None
     store.update(f"TYPE#{itype}", "CATALOG", fields, must_exist=True)
-    store.kick("dispatch")
-    store.audit(actor, "修改机型", itype, json.dumps(body, ensure_ascii=False))
+    gather(lambda: store.kick("dispatch"), lambda: store.audit(actor, "修改机型", itype, json.dumps(body, ensure_ascii=False)))
     return {"ok": True}
 
 
@@ -909,8 +1030,7 @@ def delete_type(itype, actor):
 
 
 def update_region(name, body, actor):
-    config = store.region(name)
-    if not config:
+    if name not in regions_():
         raise Bad("区域不存在", 404)
     unknown = set(body) - {"enabled", "weights", "tags", "key_name", "template", "template_overrides"}
     if unknown:
@@ -941,11 +1061,11 @@ def update_region(name, body, actor):
         for itype, value in weights.items():
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
                 raise Bad("权重必须是 0 到 1 之间的数")
-    store.update(f"REGION#{name}", "CONFIG", fields, must_exist=True)
-    for itype, value in (weights or {}).items():
-        store.set_weight(name, itype, value)
-    store.kick("dispatch")
-    store.audit(actor, "修改区域", name, json.dumps(body, ensure_ascii=False))
+    writes = [lambda: store.update(f"REGION#{name}", "CONFIG", fields, must_exist=True)]
+    if weights:
+        writes.append(lambda: store.set_weights(name, weights))
+    gather(*writes)
+    gather(lambda: store.kick("dispatch"), lambda: store.audit(actor, "修改区域", name, json.dumps(body, ensure_ascii=False)))
     return {"ok": True}
 
 
@@ -978,7 +1098,7 @@ def parallel(names, fn):
 
 
 def template_list(name, fresh=False):
-    """区域里本部署的启动模板。跨区域读一遍要几秒，缓存 5 分钟；控制台改过模板或点“刷新”时重读。"""
+    """区域里本部署的启动模板（跨区域实时查，缓存 5 分钟）。写操作前核对归属用。"""
     key = "aws:templates:" + name
     if fresh:
         with _cache_lock:
@@ -986,12 +1106,39 @@ def template_list(name, fresh=False):
     return cached(key, lambda: templates.list_templates(awsx.client("ec2", name, control=True)), ttl=300)
 
 
+def read_templates(name):
+    """查 EC2 并记到区域配置里，之后打开页面直接读表。"""
+    found = template_list(name, fresh=True)
+    store.update(f"REGION#{name}", "CONFIG", {"template_list": found, "templates_at": store.iso()}, must_exist=True)
+    with _cache_lock:
+        _cache.pop("regions", None)   # 缓存的区域配置里还是旧清单
+    return found
+
+
+def refresh_templates_later(names):
+    def one(name):
+        try:
+            read_templates(name)
+        except Exception as err:  # noqa: BLE001  后台更新失败不影响页面，下次再试
+            log.warning("template list of %s: %s", name, err)
+
+    for name in names:
+        _background.submit(one, name)
+
+
 def list_templates(query):
+    """优先用记下的清单；没记过的区域现查，记得久了的后台更新。fresh=1（点“刷新”）全部现查。"""
     configs, = gather(regions_)
-    rows = []
     fresh = (query.get("fresh") or [""])[0] == "1"
-    for name, found, error in parallel(deployed_regions(), lambda n: template_list(n, fresh)):
+    names = sorted(n for n, c in configs.items() if c.get("vpc_id"))
+    missing = [n for n in names if fresh or "template_list" not in configs[n]]
+    loaded = {name: (found, error) for name, found, error in parallel(missing, read_templates)}
+    old = store.iso(store.now() - TEMPLATE_STALE)
+    refresh_templates_later([n for n in names if n not in loaded and configs[n].get("templates_at", "") < old])
+    rows = []
+    for name in names:
         config = configs[name]
+        found, error = loaded.get(name, (config.get("template_list"), None))
         rows.append({"region": name, "templates": found or [], "error": error, "selected": config.get("template") or {},
                      "overrides": config.get("template_overrides") or {}})
     return {"regions": rows}
@@ -1042,6 +1189,7 @@ def apply_template(name, template_id, changes, source, description, set_default,
     version = templates.new_version(ec2, ssm, template_id, source, changes, description)
     if set_default:
         templates.set_default(ec2, template_id, version)
+    read_templates(name)   # 版本号变了，记下的清单跟着更新
     config = regions_()[name]
     selected = config.get("template") or {}
     if use and selected.get("id") == template_id:
@@ -1094,6 +1242,7 @@ def set_default_version(name, template_id, body, actor):
     ec2 = known_region(name)
     our_template(name, template_id)
     templates.set_default(ec2, template_id, version)
+    read_templates(name)
     store.audit(actor, "设置默认模板版本", f"{name}/{template_id}", f"v{version}")
     return {"ok": True}
 
@@ -1289,6 +1438,7 @@ GET = {"summary": summary, "overview": overview, "requests": list_requests, "nod
 
 def route(method, parts, query, body, actor):
     path = "/".join(parts)
+    _seen[0] = time.time()
     if path == "session":
         if method == "GET":
             return 200, session_view()
@@ -1306,6 +1456,8 @@ def route(method, parts, query, body, actor):
             return 200, GET[path](query)
         if len(parts) == 2 and parts[0] == "requests":
             return 200, request_detail(parts[1])
+        if len(parts) == 2 and parts[0] == "nodes" and INSTANCE_ID.match(parts[1]):
+            return 200, node_detail(parts[1])
         if len(parts) == 3 and parts[0] == "templates":
             return 200, template_versions(parts[1], parts[2])
         if len(parts) == 3 and parts[0] == "quotas" and parts[2] == "history":

@@ -40,7 +40,7 @@ def busy(sample, threshold):
 
 
 def evaluate(previous, samples, now, conf, launched):
-    """在上次结果上接着处理新记录。控制台缓冲区只有几小时，累计值存在节点记录里。"""
+    """在上次结果上接着处理新记录。控制台缓冲区只有几小时，累计值存在节点记录和它的历史记录里。"""
     prev = previous or {}
     seen = int(prev.get("sample_at") or 0)
     idle_since = int(prev["idle_since"]) if prev.get("idle_since") else None
@@ -102,12 +102,19 @@ def check(nodes, now=None, alert=False):
             log.warning("console output of %s: %s", node["instance_id"], err)
             return None
         try:
-            probe = evaluate(node.get("probe"), parse(text), now, conf, fleet.epoch(node["launched_at"]))
+            iid = node["instance_id"]
+            previous = dict(node.get("probe") or {})
+            inline = previous.pop("history", None)   # 早期版本存在节点记录里，这次挪到单独的记录
+            before = inline if inline is not None else store.probe_history(iid)
+            probe = evaluate(dict(previous, history=before), parse(text), now, conf, fleet.epoch(node["launched_at"]))
+            history = probe.pop("history")
             # 每一段闲置只提醒一次
             fresh = alert and probe["state"] == "idle" and probe.get("alerted") != probe["idle_since"]
             if fresh:
                 probe["alerted"] = probe["idle_since"]
-            store.update_node(node["instance_id"], {"probe": probe})
+            if inline is not None or history != [[int(t), int(u)] for t, u in before]:
+                store.put_probe_history(iid, history)
+            store.update_node(iid, {"probe": probe})
         except Exception:  # noqa: BLE001  一台实例的数据有问题，其他实例照常检查
             log.exception("idle check of %s", node["instance_id"])
             return None

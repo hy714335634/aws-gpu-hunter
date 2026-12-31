@@ -5,6 +5,7 @@ Lambda 用自身角色；控制台按所选 profile（云上是实例角色）�
 区域多时控制器 512MB 内存会用完。resource 不是线程安全的，DynamoDB 仍然每个线程一个。
 操作 EC2 和 Step Functions 的接口经 control role 访问。测试和本地演示用 set_factory 换成假实现。
 """
+import gzip
 import os
 import threading
 import time
@@ -37,6 +38,11 @@ def set_factory(factory):
     """factory(service, region, control) -> 客户端或 resource。传 None 恢复真实实现。"""
     _state["factory"] = factory
     _state["generation"] += 1
+
+
+def generation():
+    """连接换过（profile、角色或测试实现）就加一，缓存据此作废。"""
+    return _state["generation"]
 
 
 def control_role():
@@ -120,11 +126,29 @@ def client(service, region, control=False, config=None):
         return hit[1]
 
 
+def _accept_gzip(request, **_):
+    request.headers["Accept-Encoding"] = "gzip"
+
+
+def _gunzip(response_dict, **_):
+    # botocore 不解压响应。在解析前解压；CRC 校验看的是原始字节，不受影响
+    if (response_dict.get("headers") or {}).get("content-encoding") == "gzip":
+        response_dict["body"] = gzip.decompress(response_dict["body"])
+
+
+def compressed(client):
+    """让 DynamoDB 返回 gzip：节点、任务这类数据能压到十分之一左右，从本机访问时少传很多。"""
+    client.meta.events.register("before-send.dynamodb", _accept_gzip)
+    client.meta.events.register("before-parse.dynamodb", _gunzip)
+    return client
+
+
 def dynamodb():
     if _state["factory"]:
         return _state["factory"]("dynamodb-resource", TABLE_REGION, False)
     if getattr(_local, "generation", None) != _state["generation"]:
         with _lock:
             _local.ddb = session().resource("dynamodb", region_name=TABLE_REGION, config=CONFIG)
+            compressed(_local.ddb.meta.client)
             _local.generation = _state["generation"]
     return _local.ddb

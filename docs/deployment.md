@@ -184,6 +184,11 @@ created once; manage later versions in the console. Console defaults such as `ID
 written at the first deploy; a later deploy overwrites a setting changed in the console only if its value in `config.env`
 changed.
 
+The controller archives terminated nodes: polling reads only running and recently terminated records, and the nodes page
+still shows archived ones under 已终止 and 全部. The first run after upgrading archives the history; restart the local console
+too, because an older console does not see archived nodes. Launch template lists are kept in the state table: the console
+reads them directly, refreshes entries older than 10 minutes in the background, and 刷新 queries EC2 right away.
+
 From a version without deployment IDs: just run the deploy again. It recognizes the old deployment and keeps its names. If
 the same control Region also holds a deployment with an ID, set `DEPLOYMENT_ID=legacy` for the old one.
 

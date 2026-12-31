@@ -9,12 +9,14 @@ pk / sk                                   gsi1pk / gsi1sk（列表用）
   REQ#<id>      RGN#<区域>                  该任务在该区域的请求统计
   REQ#<id>|SYS  EVT#<时间>#…                EVT / 时间（30 天过期）
   CLAIM#<区域>   <id>#<机型>#<token>         进行中的请求
-  NODE#<实例>    NODE                       NODE / 启动时间
-  NODE#<实例>    RESV                       RESV / 申请时间（该节点最近一次容量预留）
+  NODE#<实例>    NODE                       NODE / 启动时间；终止后归档到 NODE#GONE / 终止时间
+  NODE#<实例>    PROBE                      GPU 利用率历史，单独存放，列表查询不读
+  NODE#<实例>    RESV                       RESV / 申请时间（该节点最近一次容量预留）；节点归档且预留结束后为 RESV#DONE
   STATS         <小时>#<区域>               按小时累计的请求结果
   AUDIT         <时间>#<随机>               操作记录
   KICK          <时间>#<随机>               让控制器立即处理的指令
 """
+import calendar
 import os
 import secrets
 import time
@@ -31,6 +33,7 @@ EVENT_TTL = 30 * 24 * 3600
 AUDIT_TTL = 180 * 24 * 3600
 OPEN_STATUS = ("running", "paused")
 _pair = ThreadPoolExecutor(max_workers=4, thread_name_prefix="list")
+_gets = ThreadPoolExecutor(max_workers=8, thread_name_prefix="get")
 
 
 def table_name():
@@ -93,17 +96,18 @@ def get(pk, sk, consistent=True):
     return _table().get_item(Key=_key(pk, sk), ConsistentRead=consistent).get("Item")
 
 
-def batch_get(keys):
-    found, name = {}, table_name()
-    for start in range(0, len(keys), 100):
-        pending = {name: {"Keys": [_key(*k) for k in keys[start:start + 100]], "ConsistentRead": True}}
-        while pending:
-            resp = awsx.dynamodb().batch_get_item(RequestItems=pending)
-            for items in resp.get("Responses", {}).values():
-                for item in items:
-                    found[(item["pk"], item["sk"])] = item
-            pending = resp.get("UnprocessedKeys") or None
-    return found
+def get_many(keys):
+    """按键并行强一致读，返回顺序和 keys 一致，没有的是 None。耗时约一次往返；不用 BatchGetItem，角色不需要那个权限。"""
+    if len(keys) <= 1:
+        return [get(*key) for key in keys]
+    return list(_gets.map(lambda key: get(*key), keys))
+
+
+def warm():
+    """读取线程各自建连接，空闲久了下一次要重新握手。控制台定时调一下。"""
+    for pool, count in ((_gets, 8), (_pair, 4)):
+        for _ in range(count):
+            pool.submit(get, "SETTINGS", "GLOBAL", False)
 
 
 def _query(kwargs, limit=None):
@@ -420,11 +424,42 @@ def node_item(node):
 
 
 def nodes(limit=2000):
+    """未归档的节点：运行中、启动中、停止、释放中的，和刚终止还没归档的。轮询只读这些。"""
     return query_index("NODE", newest_first=True, limit=limit)
+
+
+def gone_nodes(since=None, limit=2000):
+    """已归档的（终止了的）节点，按终止时间倒序；since 只取这个时间以后终止的。"""
+    return query_index("NODE#GONE", newest_first=True, limit=limit, since=since)
+
+
+def archive_node(node):
+    """终止的节点挪出轮询范围。早期版本存在节点里的利用率历史一起移走。节点状态又变了就不挪。"""
+    iid = node["instance_id"]
+    fields = {"gsi1pk": "NODE#GONE", "gsi1sk": f"{node.get('terminated_at') or iso()}#{iid}"}
+    probe = node.get("probe")
+    if probe and probe.get("history"):
+        put_probe_history(iid, probe["history"])
+        fields["probe"] = {k: v for k, v in probe.items() if k != "history"}
+    return update(f"NODE#{iid}", "NODE", fields, expect={"state": "terminated"}, must_exist=True) is not None
 
 
 def get_node(iid):
     return get(f"NODE#{iid}", "NODE")
+
+
+def get_nodes(ids):
+    """按 ID 取节点（含已归档的），返回 {实例 ID: 节点}。"""
+    found = get_many([(f"NODE#{iid}", "NODE") for iid in ids])
+    return {n["instance_id"]: n for n in found if n}
+
+
+def probe_history(iid):
+    return (get(f"NODE#{iid}", "PROBE", consistent=False) or {}).get("history") or []
+
+
+def put_probe_history(iid, history):
+    put({"pk": f"NODE#{iid}", "sk": "PROBE", "history": history})
 
 
 def update_node(iid, fields):
@@ -461,7 +496,16 @@ def reservation(iid):
 
 
 def reservations():
+    """还在用的预留记录：未归档节点的，和仍占着预留的。"""
     return query_index("RESV", newest_first=True)
+
+
+def done_reservations():
+    return query_index("RESV#DONE", newest_first=True, limit=2000)
+
+
+def archive_reservation(item):
+    return update(item["pk"], "RESV", {"gsi1pk": "RESV#DONE"}, expect={"state": item["state"]}, must_exist=True) is not None
 
 
 def put_reservation(item):
@@ -514,6 +558,16 @@ def stats_since(hours=24):
     return query("STATS", between=(start, stats_hour() + "#~"), consistent=False)
 
 
+def stats_before(hour, hours=24):
+    """hour 之前的几个小时（不含 hour 本身）。过去的小时不会再变，可以缓存。"""
+    ts = calendar.timegm(time.strptime(hour, "%Y-%m-%dT%H"))
+    return query("STATS", between=(stats_hour(ts - (hours - 1) * 3600), hour), consistent=False)
+
+
+def stats_of_hour(hour):
+    return query("STATS", prefix=hour, consistent=False)
+
+
 def audit(actor, action, target="", detail=""):
     ts = time.time()
     put({"pk": "AUDIT", "sk": f"{ts:017.3f}#{secrets.token_hex(3)}", "at": iso(ts), "actor": actor or "unknown",
@@ -557,6 +611,18 @@ def lease_save(name, token, fields):
 def _ensure_map(key, attr):
     _table().update_item(Key=key, UpdateExpression="SET #m = if_not_exists(#m, :empty)",
                          ExpressionAttributeNames={"#m": attr}, ExpressionAttributeValues={":empty": {}})
+
+
+def set_weights(name, weights):
+    """一次写入几个机型的权重。"""
+    key = _key(f"REGION#{name}", "CONFIG")
+    _ensure_map(key, "weights")
+    names, values, sets = {"#w": "weights"}, {}, []
+    for i, (itype, value) in enumerate(weights.items()):
+        names[f"#t{i}"], values[f":v{i}"] = itype, num(value)
+        sets.append(f"#w.#t{i} = :v{i}")
+    _retry_conflict(lambda: _table().update_item(Key=key, UpdateExpression="SET " + ", ".join(sets),
+                                                 ExpressionAttributeNames=names, ExpressionAttributeValues=values))
 
 
 def set_weight(name, itype, value, only_missing=False):

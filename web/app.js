@@ -4,7 +4,7 @@
   "use strict";
 
   var S = { session: null, view: null, arg: null, frame: null, summary: null, timer: null, lastLoad: 0,
-            lastSummary: 0, cache: {}, data: {}, inflight: {}, loading: {}, writes: 0, shown: null, fresh: false };
+            lastSummary: 0, cache: {}, data: {}, inflight: {}, loading: {}, writes: 0, writing: 0, shown: null, fresh: false };
   var $ = function (id) { return document.getElementById(id); };
   var store = {
     get: function (k, d) { try { var v = localStorage.getItem("gh-" + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
@@ -106,7 +106,7 @@
   function key() { return sessionStorage.getItem("gh-key") || ""; }
   function api(method, path, body) {
     var write = method !== "GET" && path !== "preflight";
-    if (write) forget();
+    if (write) { forget(); S.writing++; }
     return fetch("api/" + path, { method: method, headers: { "x-gpu-token": key(), "x-gpu-actor": encodeURIComponent(store.get("actor", "")), "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined })
       .then(function (r) {
         return r.json().catch(function () { return {}; }).then(function (data) {
@@ -115,7 +115,7 @@
           if (!r.ok) throw new Error(data.error || ("请求失败 " + r.status));
           return data;
         });
-      }).finally(function () { if (write) forget(); });
+      }).finally(function () { if (write) { S.writing--; forget(); } });
   }
 
   /* ---------- 页面数据：切换时先显示上次读到的，再刷新 ---------- */
@@ -166,6 +166,11 @@
     });
   }
   function refreshNow() { S.lastLoad = 0; S.lastSummary = 0; tick(); }
+  /* 操作先按预期结果改页面，接口返回后以服务端为准；失败时重新读取还原 */
+  function preview(change) { if (S.frame && S.frame.patch) S.frame.patch(change); }
+  function patchNodes(ids, change) {
+    preview(function (d) { (d.nodes || []).forEach(function (n) { if (ids.indexOf(n.instance_id) > -1) change(n); }); });
+  }
 
   /* ---------- 对话框、抽屉、菜单、复制 ---------- */
   /* 面板里各控件的当前值，用来判断用户有没有改过 */
@@ -329,11 +334,13 @@
         })))), held.length ? h("label", { class: "row" }, drop, "同时取消这几台的容量预留（" + held.length + " 个，不取消会继续按小时计费）") : null) })
       .then(function (yes) {
         if (!yes) return;
-        act(button, api("POST", "nodes/release", { ids: live.map(function (n) { return n.instance_id; }), confirm: live.length, cancel_reservation: held.length > 0 && drop.checked }), function (d) {
+        var ids = live.map(function (n) { return n.instance_id; });
+        var sent = api("POST", "nodes/release", { ids: ids, confirm: ids.length, cancel_reservation: held.length > 0 && drop.checked });
+        patchNodes(ids, function (n) { n.state = "shutting-down"; });
+        act(button, sent, function (d) {
           var failed = Object.keys(d.failed || {});
           toast("已释放 " + d.released.length + " 台" + (failed.length ? "；" + failed.join("、") + " 失败" : ""), failed.length > 0);
-          refreshNow();
-        });
+        }).finally(refreshNow);
       });
   }
   function assign(list) {
@@ -343,8 +350,9 @@
       body: h("div", { class: "stack" }, h("label", { class: "field" }, h("span", {}, "使用人"), who), h("label", { class: "field" }, h("span", {}, "备注"), note)) })
       .then(function (yes) {
         if (!yes) return;
-        Promise.all(list.map(function (n) { return api("PATCH", "nodes/" + n.instance_id, { assignee: who.value, note: note.value }); }))
-          .then(function () { toast("已保存"); refreshNow(); }).catch(fail);
+        var sent = Promise.all(list.map(function (n) { return api("PATCH", "nodes/" + n.instance_id, { assignee: who.value, note: note.value }); }));
+        patchNodes(list.map(function (n) { return n.instance_id; }), function (n) { n.assignee = who.value; n.note = note.value; });
+        sent.then(function () { toast("已保存"); }).catch(fail).finally(refreshNow);
       });
   }
 
@@ -359,10 +367,11 @@
   function keep(list, button) {
     var ids = list.filter(extraPending).map(function (n) { return n.instance_id; });
     if (!ids.length) return toast("所选节点没有待确认的超额实例", true);
-    act(button, api("POST", "nodes/confirm", { ids: ids }), function (d) {
+    var sent = api("POST", "nodes/confirm", { ids: ids });
+    patchNodes(ids, function (n) { n.overflow = Object.assign({}, n.overflow, { state: "kept", by: store.get("actor", "") || "未署名" }); });
+    act(button, sent, function (d) {
       toast("已确认保留 " + d.confirmed.length + " 台" + (d.skipped.length ? "；" + d.skipped.length + " 台已在释放中" : ""), d.skipped.length > 0);
-      refreshNow();
-    });
+    }).finally(refreshNow);
   }
 
   /* ---------- GPU 闲置与容量预留 ---------- */
@@ -411,11 +420,31 @@
       r.state !== "active" && !r.cancel_requested ? stepDots(r.step || 0, r.state === "failed") : null),
       note ? h("span", { class: "sub clip", title: note }, note) : null];
   }
+  /* 列表里不带利用率历史和预留日志：打开详情时读一次，节点有新数据时再读 */
+  var details = {};
+  function nodeDetail(n) {
+    var p = n.probe || {}, r = n.reservation || {};
+    var mark = [p.sample_at, p.state, r.state, r.step, r.attempts, r.cancel_requested, r.message].join("|");
+    var have = details[n.instance_id];
+    if (have && have.mark === mark) return have;
+    var entry = details[n.instance_id] = { mark: mark, history: have && have.history, log: have && have.log };
+    api("GET", "nodes/" + n.instance_id).then(function (d) {
+      if (details[n.instance_id] !== entry) return;
+      entry.history = (d.node.probe || {}).history || [];
+      entry.log = (d.node.reservation || {}).log || [];
+      var box = $("drawer");
+      if (box.open && box.dataset.node === n.instance_id) nodeDrawer(box.node);
+    }).catch(function (e) { delete details[n.instance_id]; fail(e); });
+    return entry;
+  }
   function nodeDrawer(n) {
     var d = $("drawer"), same = d.open && d.dataset.node === n.instance_id, keep = same ? d.querySelector(".d-body").scrollTop : 0;
-    var shown = JSON.stringify([n.state, n.private_ip, n.price_hour, n.assignee, n.owner, n.probe, n.reservation, n.overflow]);
+    var more = nodeDetail(n);
+    var shown = JSON.stringify([n.state, n.private_ip, n.price_hour, n.assignee, n.owner, n.probe, n.reservation, n.overflow, more.history, more.log]);
+    d.node = n;
     if (same && d.shown === shown) return;  // 内容没变就不重画，免得焦点和选中的文字丢掉
-    var p = n.probe || { state: "waiting" }, r = n.reservation, running = n.state === "running";
+    var p = Object.assign({ state: "waiting" }, n.probe, { history: more.history });
+    var r = n.reservation && Object.assign({}, n.reservation, { log: more.log }), running = n.state === "running";
     var gpu = h("section", { class: "panel" }, h("header", {}, h("h2", {}, "GPU 利用率"), running ? chip((PROBE[p.state] || [""])[0], probeLabel(p)) : status(NODE, n.state)), h("div", { class: "body stack" }, gpuBody(n, p)));
     var resv = h("section", { class: "panel" }, h("header", {}, h("h2", {}, "按需容量预留（ODCR）"), r ? chip(RESV[r.state][0], r.cancel_requested ? "取消中" : RESV[r.state][1]) : null,
       holding(r) && !r.cancel_requested ? btn("取消预留", function () { unreserve([n]); }, "small") : null,
@@ -484,11 +513,13 @@
       h("div", { class: "tw" }, h("table", {}, h("tbody", {}, ok.map(function (n) { return h("tr", {}, h("td", { class: "mono" }, n.instance_id), h("td", {}, n.instance_type), h("td", {}, n.az), h("td", {}, n.reserve_quota_ok === false ? chip("warn", "配额紧") : null)); }))))) })
       .then(function (yes) {
         if (!yes) return;
-        api("POST", "nodes/reserve", { ids: ok.map(function (n) { return n.instance_id; }), days: Number(days) }).then(function (d) {
+        var ids = ok.map(function (n) { return n.instance_id; });
+        var sent = api("POST", "nodes/reserve", { ids: ids, days: Number(days) });
+        patchNodes(ids, function (n) { n.reservation = { state: "queued", step: 0, days: Number(days), price_hour: n.price_hour }; });
+        sent.then(function (d) {
           var skipped = Object.keys(d.skipped || {});
           toast("已提交 " + d.queued.length + " 台，进度在“容量预留”列" + (skipped.length ? "；" + skipped.length + " 台跳过" : ""), false);
-          refreshNow();
-        }).catch(fail);
+        }).catch(fail).finally(refreshNow);
       });
   }
   function unreserve(list) {
@@ -498,7 +529,10 @@
       body: h("p", {}, "取消后预留停止计费。实例继续运行，但停止后不保证能够再次启动。") })
       .then(function (yes) {
         if (!yes) return;
-        api("POST", "nodes/unreserve", { ids: have.map(function (n) { return n.instance_id; }) }).then(function () { toast("已提交取消"); refreshNow(); }).catch(fail);
+        var ids = have.map(function (n) { return n.instance_id; });
+        var sent = api("POST", "nodes/unreserve", { ids: ids });
+        patchNodes(ids, function (n) { n.reservation = Object.assign({}, n.reservation, { cancel_requested: true }); });
+        sent.then(function () { toast("已提交取消"); }).catch(fail).finally(refreshNow);
       });
   }
   /* ---------- 通用组件 ---------- */
@@ -711,11 +745,13 @@
             r.status === "paused" ? iconBtn("play", "继续", function (e) { stateAction(r.request_id, "resume", e.currentTarget); }) : null,
             r.status === "running" || r.status === "paused" ? iconBtn("x", "取消任务", function () { cancelRequest(r.request_id); }) : null));
       }
-      return { update: function (d) { last = d; draw(); } };
+      return { update: function (d) { last = d; draw(); }, patch: function (change) { if (last) { change(last); draw(); } } };
     }
   };
   function stateAction(id, action, button) {
-    act(button, api("POST", "requests/" + id + "/" + action), function () { toast({ pause: "已暂停", resume: "已继续", cancel: "已取消" }[action]); refreshNow(); });
+    var sent = api("POST", "requests/" + id + "/" + action), next = { pause: "paused", resume: "running", cancel: "cancelled" }[action];
+    preview(function (d) { [d.request].concat(d.requests || []).forEach(function (r) { if (r && r.request_id === id) r.status = next; }); });
+    act(button, sent, function () { toast({ pause: "已暂停", resume: "已继续", cancel: "已取消" }[action]); }).finally(refreshNow);
   }
   function cancelRequest(id) {
     ask({ title: "取消任务", danger: true, confirm: "取消任务", body: h("p", {}, "停止为任务 " + id + " 申请实例。已开通的实例保留，可在“节点”页释放；启动中的实例仍会记录。") })
@@ -775,7 +811,7 @@
               h("td", { class: "num" }, x.attempts), h("td", { class: "wrap", title: x.last_message }, x.last_code ? CODE[x.last_code] || x.last_code : "—"), h("td", {}, x.last_at ? ago(x.last_at) : "—"));
           })))) : h("div", { class: "empty" }, "没有符合条件的区域。"));
       }
-      return { update: function (d) { last = d; draw(); } };
+      return { update: function (d) { last = d; draw(); }, patch: function (change) { if (last) { change(last); draw(); } } };
     }
   };
   function nodeTable(nodes) {
@@ -891,9 +927,10 @@
   }
 
   /* ================================================================ 节点 */
+  function showsGone(state) { return state === "terminated" || state === "all"; }
   var nodesView = {
     title: "节点", poll: 5000,
-    load: function () { return api("GET", "nodes"); },
+    load: function () { return api("GET", "nodes" + (S.cache.nodes && showsGone(S.cache.nodes.state) ? "?gone=1" : "")); },
     mount: function (root) {
       var ui = S.cache.nodes || (S.cache.nodes = { state: "live", q: "", region: "", type: "", owner: "", sort: "launched_at", dir: -1, sel: {} });
       if (S.arg === "idle" || S.arg === "reserved" || S.arg === "extra") ui.state = S.arg;
@@ -901,7 +938,10 @@
       fill(root, filters, summary, h("section", { class: "panel" }, h("header", {}, bulk), table));
       function frame(d) {
         var uniq = function (k) { return Object.keys(d.nodes.reduce(function (a, n) { if (n[k]) a[n[k]] = 1; return a; }, {})).sort(); };
-        fill(filters, segmented([["live", "未终止"], ["running", "运行中"], ["idle", "闲置"], ["reserved", "有预留"], ["extra", "超额"], ["terminated", "已终止"], ["all", "全部"]], ui.state, function (v) { ui.state = v; draw(); }, "状态"),
+        fill(filters, segmented([["live", "未终止"], ["running", "运行中"], ["idle", "闲置"], ["reserved", "有预留"], ["extra", "超额"], ["terminated", "已终止"], ["all", "全部"]], ui.state, function (v) {
+          ui.state = v; draw();
+          if (showsGone(v) && last && !last.gone) { delete S.data[viewKey("nodes")]; refreshNow(); }
+        }, "状态"),
           searchBox(ui.q, "搜实例、IP、使用人、备注", function (v) { ui.q = v; draw(); }),
           select([["", "全部区域"]].concat(uniq("region").map(function (x) { return [x, x]; })), ui.region, function (v) { ui.region = v; draw(); }, "区域"),
           select([["", "全部机型"]].concat(uniq("instance_type").map(function (x) { return [x, x]; })), ui.type, function (v) { ui.type = v; draw(); }, "机型"),
@@ -961,6 +1001,10 @@
       }
       function draw() {
         if (!last) return;
+        if (showsGone(ui.state) && !last.gone) {
+          fill(summary); fill(bulk, h("h2", {}, "节点"));
+          return fill(table, h("div", { class: "empty" }, "正在读取已终止的节点…"));
+        }
         var list = visible(), picked = selected(list);
         var live = list.filter(function (n) { return n.state !== "terminated" && n.state !== "shutting-down"; });
         var byType = live.reduce(function (a, n) { a[n.instance_type] = (a[n.instance_type] || 0) + 1; return a; }, {});
@@ -994,7 +1038,7 @@
           if (node) nodeDrawer(node);
         }
       }
-      return { update: function (d) {
+      return { patch: function (change) { if (last) { change(last); draw(); } }, update: function (d) {
         bastion = d.bastion; idleConf = d.idle; last = d;
         /* 下拉选项随节点变化；正在搜索框里输入时不重建 */
         var options = JSON.stringify(["region", "instance_type", "owner"].map(function (k) { return d.nodes.map(function (n) { return n[k]; }).sort().filter(function (x, i, a) { return a.indexOf(x) === i; }); }));
@@ -1426,10 +1470,13 @@
     S.timer = setTimeout(tick, 1000);
     if (!S.session || !S.session.connected || document.hidden || !S.view) return;
     var now = Date.now(), view = VIEWS[S.view], target = S.view, arg = S.arg, id = viewKey(target, arg);
-    if (!S.loading[id] && (S.lastLoad === 0 || (view.poll && now - S.lastLoad >= view.poll && !busy()))) {
+    /* 写操作进行中读到的可能还是旧状态，会把刚改的页面改回去；写完会立即刷新。页面还没显示时照常读 */
+    if (!S.loading[id] && (!S.writing || S.pending) && (S.lastLoad === 0 || (view.poll && now - S.lastLoad >= view.poll && !busy()))) {
       S.loading[id] = true; S.lastLoad = now;   // 按页面记，别的页面读得慢不挡这一页
+      var writes = S.writes;
       fetchView(target, arg).then(function (d) {
         if (S.view !== target || S.arg !== arg) return;
+        if ((writes !== S.writes || S.writing) && !S.pending) { S.lastLoad = 0; return; }   // 读的过程中有写入，这份可能是旧的
         if (S.pending && S.pending.view === target) { fill($("view"), S.pending.holder); S.frame = S.pending.frame; S.pending = null; }
         /* 不轮询的页面：数据和刚显示的缓存一样就不重画，免得打断正在填的内容 */
         var same = !view.poll && S.shown && S.shown.writes === S.writes && S.shown.json === JSON.stringify(d);
