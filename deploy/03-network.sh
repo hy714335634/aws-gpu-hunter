@@ -5,7 +5,7 @@
 # 可重复执行，只补缺的部分；BASTION_CIDR、BASTION_PORTS 改了会把旧的堡垒机规则换成新的。关掉 NAT_GATEWAY 不会删已建的 NAT。
 . "$(dirname "$0")/lib.sh"
 usage() { echo "用法: ./03-network.sh [--config 文件] [--region 区域]... [--apply]"; }
-parse_args "$@"; load_config; check_account
+parse_args "$@"; load_config; check_account; resolve_deployment deploy
 BASTION=$(bastion_cidrs)
 [ -n "$BASTION" ] || log "BASTION_CIDR 没填：安全组先不放行 SSH，以后填上重跑本脚本。"
 [ "$NAT_GATEWAY" != yes ] || log "NAT_GATEWAY=yes：每个区域一个 NAT 网关和一个公网 IPv4 地址，按小时和流量计费（us-east-1 约 \$0.05/小时，另加 \$0.045/GB；其他区域单价不同）。"
@@ -77,7 +77,7 @@ nat_gateway() { # 区域 VPC 私有路由表 可用区清单：公有子网、�
   else
     az=$(nat_zone "$r" "$4")
     pub=$(aws ec2 create-subnet --region "$r" --vpc-id "$vpc" --availability-zone-id "$az" --cidr-block "$cidr" \
-      --tag-specifications "$(tags_spec subnet "gpu-hunter-public-$az" | jq -c '.[0].Tags += [{Key:"gpu-hunter:tier",Value:"public"}]')" \
+      --tag-specifications "$(tags_spec subnet "$PREFIX-public-$az" | jq -c '.[0].Tags += [{Key:"gpu-hunter:tier",Value:"public"}]')" \
       --query Subnet.SubnetId --output text)
     did "公有子网 $pub $az $cidr"
   fi
@@ -87,18 +87,18 @@ nat_gateway() { # 区域 VPC 私有路由表 可用区清单：公有子网、�
   elif [ "$APPLY" -ne 1 ]; then plan "创建互联网网关"
   else
     # 上次建了没挂上的接着用
-    igw=$(aws ec2 describe-internet-gateways --region "$r" --filters "Name=tag:app,Values=$APP" --output json |
-      jq -r '[.InternetGateways[] | select((.Attachments | length) == 0) | .InternetGatewayId][0] // empty')
-    [ -n "$igw" ] || igw=$(aws ec2 create-internet-gateway --region "$r" --tag-specifications "$(tags_spec internet-gateway gpu-hunter)" --query InternetGateway.InternetGatewayId --output text)
+    igw=$(aws ec2 describe-internet-gateways --region "$r" --filters "${OURS[@]}" --query "InternetGateways$MINE" --output json |
+      jq -r '[.[] | select((.Attachments | length) == 0) | .InternetGatewayId][0] // empty')
+    [ -n "$igw" ] || igw=$(aws ec2 create-internet-gateway --region "$r" --tag-specifications "$(tags_spec internet-gateway "$PREFIX")" --query InternetGateway.InternetGatewayId --output text)
     aws ec2 attach-internet-gateway --region "$r" --internet-gateway-id "$igw" --vpc-id "$vpc"
     did "互联网网关 $igw"
   fi
 
-  prt=$(first aws ec2 describe-route-tables --region "$r" --filters "Name=vpc-id,Values=$vpc" "Name=tag:Name,Values=gpu-hunter-public" --query 'RouteTables[0].RouteTableId' --output text)
+  prt=$(first aws ec2 describe-route-tables --region "$r" --filters "Name=vpc-id,Values=$vpc" "Name=tag:Name,Values=$PREFIX-public" --query 'RouteTables[0].RouteTableId' --output text)
   if [ -n "$prt" ]; then skip "公有路由表 $prt"
   elif [ "$APPLY" -ne 1 ]; then plan "创建公有路由表（默认路由指向互联网网关）"
   else
-    prt=$(aws ec2 create-route-table --region "$r" --vpc-id "$vpc" --tag-specifications "$(tags_spec route-table gpu-hunter-public)" --query RouteTable.RouteTableId --output text)
+    prt=$(aws ec2 create-route-table --region "$r" --vpc-id "$vpc" --tag-specifications "$(tags_spec route-table "$PREFIX-public")" --query RouteTable.RouteTableId --output text)
     did "公有路由表 $prt"
   fi
   if [ "$APPLY" -eq 1 ]; then
@@ -112,11 +112,11 @@ nat_gateway() { # 区域 VPC 私有路由表 可用区清单：公有子网、�
   if [ -n "$nat" ]; then skip "NAT 网关 $nat"
   elif [ "$APPLY" -ne 1 ]; then plan "分配弹性 IP、创建 NAT 网关（按小时计费）"
   else
-    eip=$(aws ec2 describe-addresses --region "$r" --filters "Name=tag:app,Values=$APP" --output json |
-      jq -r '[.Addresses[] | select(.AssociationId == null) | .AllocationId][0] // empty')
-    [ -n "$eip" ] || eip=$(aws ec2 allocate-address --region "$r" --domain vpc --tag-specifications "$(tags_spec elastic-ip gpu-hunter-nat)" --query AllocationId --output text)
+    eip=$(aws ec2 describe-addresses --region "$r" --filters "${OURS[@]}" --query "Addresses$MINE" --output json |
+      jq -r '[.[] | select(.AssociationId == null) | .AllocationId][0] // empty')
+    [ -n "$eip" ] || eip=$(aws ec2 allocate-address --region "$r" --domain vpc --tag-specifications "$(tags_spec elastic-ip "$PREFIX-nat")" --query AllocationId --output text)
     nat=$(aws ec2 create-nat-gateway --region "$r" --subnet-id "$pub" --allocation-id "$eip" \
-      --tag-specifications "$(tags_spec natgateway gpu-hunter)" --query NatGateway.NatGatewayId --output text)
+      --tag-specifications "$(tags_spec natgateway "$PREFIX")" --query NatGateway.NatGatewayId --output text)
     did "NAT 网关 $nat"
   fi
   if [ "$APPLY" -ne 1 ]; then plan "私有子网默认路由指向 NAT"; return 0; fi
@@ -143,17 +143,17 @@ net_region() {
   count=$(echo "$zones" | wc -l | tr -d ' ')
   [ "$NAT_GATEWAY" != yes ] || bpa_warn "$r"
 
-  vpc=$(first aws ec2 describe-vpcs --region "$r" --filters "Name=tag:app,Values=$APP" "Name=cidr,Values=$cidr" --query 'Vpcs[0].VpcId' --output text)
+  vpc=$(first aws ec2 describe-vpcs --region "$r" --filters "${OURS[@]}" "Name=cidr,Values=$cidr" --query "Vpcs$MINE.VpcId | [0]" --output text)
   if [ -z "$vpc" ]; then
-    other=$(first aws ec2 describe-vpcs --region "$r" --filters "Name=tag:app,Values=$APP" --query 'Vpcs[0].CidrBlock' --output text)
-    [ -z "$other" ] || die "这个区域已有 gpu-hunter 的 VPC（${other}），和 VPC_CIDR 算出的 $cidr 不一致。改回原来的 VPC_CIDR，或先拆除这个区域。"
+    other=$(first aws ec2 describe-vpcs --region "$r" --filters "${OURS[@]}" --query "Vpcs$MINE.CidrBlock | [0]" --output text)
+    [ -z "$other" ] || die "这个区域已有本部署的 VPC（${other}），和 VPC_CIDR 算出的 $cidr 不一致。改回原来的 VPC_CIDR，或先拆除这个区域。"
     if [ "$APPLY" -ne 1 ]; then
       block="$cidr"; [ "$count" -le 4 ] || block="$cidr 和 $net.64/26"
       plan "创建 VPC ${block}，$count 个可用区各一个私有子网（$(echo $zones)），路由表、安全组和 S3 端点"
       [ "$NAT_GATEWAY" != yes ] || plan "创建公有子网 $net.128/28、互联网网关、弹性 IP 和 NAT 网关，私有子网默认路由指向 NAT"
       return 0
     fi
-    vpc=$(aws ec2 create-vpc --region "$r" --cidr-block "$cidr" --tag-specifications "$(tags_spec vpc gpu-hunter)" --query Vpc.VpcId --output text)
+    vpc=$(aws ec2 create-vpc --region "$r" --cidr-block "$cidr" --tag-specifications "$(tags_spec vpc "$PREFIX")" --query Vpc.VpcId --output text)
     aws ec2 wait vpc-available --region "$r" --vpc-ids "$vpc"
     aws ec2 modify-vpc-attribute --region "$r" --vpc-id "$vpc" --enable-dns-hostnames
     did "VPC $vpc $cidr"
@@ -163,9 +163,10 @@ net_region() {
   [ "$count" -le 4 ] || add_cidr "$r" "$vpc" "$net.64/26"
 
   existing=$(aws ec2 describe-subnets --region "$r" --filters "Name=vpc-id,Values=$vpc" \
-    --query 'Subnets[].[AvailabilityZoneId,CidrBlock,SubnetId,Tags[?Key==`gpu-hunter:tier`].Value | [0]]' --output text)
+    --query 'Subnets[].[AvailabilityZoneId,CidrBlock,SubnetId,Tags[?Key==`gpu-hunter:tier`].Value | [0],Tags[?Key==`app`].Value | [0]]' --output text)
   for azid in $zones; do
-    if echo "$existing" | awk '$4 != "public" {print $1}' | grep -qx "$azid"; then skip "子网 $azid"; continue; fi
+    # 别人在这个 VPC 里建的子网只占网段，不算本平台的
+    if echo "$existing" | awk -v app="$APP" '$4 != "public" && $5 == app {print $1}' | grep -qx "$azid"; then skip "子网 $azid"; continue; fi
     block=""
     for i in 0 16 32 48 64 80 96 112; do
       if ! echo "$existing" | awk '{print $2}' | grep -qx "$net.$i/28"; then block="$net.$i/28"; break; fi
@@ -173,21 +174,21 @@ net_region() {
     if [ -z "$block" ]; then log "  网段已分完，$azid 不再建子网"; continue; fi
     if [ "$APPLY" -ne 1 ]; then plan "创建子网 $azid $block"; sub="(新建)"; else
       sub=$(aws ec2 create-subnet --region "$r" --vpc-id "$vpc" --availability-zone-id "$azid" --cidr-block "$block" \
-        --tag-specifications "$(tags_spec subnet "gpu-hunter-$azid")" --query Subnet.SubnetId --output text)
+        --tag-specifications "$(tags_spec subnet "$PREFIX-$azid")" --query Subnet.SubnetId --output text)
       did "子网 $sub $azid $block"
     fi
     existing="$existing
-$azid $block $sub private"
+$azid $block $sub private $APP"
   done
 
-  rtb=$(first aws ec2 describe-route-tables --region "$r" --filters "Name=vpc-id,Values=$vpc" "Name=tag:Name,Values=gpu-hunter" --query 'RouteTables[0].RouteTableId' --output text)
+  rtb=$(first aws ec2 describe-route-tables --region "$r" --filters "Name=vpc-id,Values=$vpc" "Name=tag:Name,Values=$PREFIX" --query 'RouteTables[0].RouteTableId' --output text)
   if [ -z "$rtb" ]; then
     if [ "$APPLY" -ne 1 ]; then
       plan "创建路由表、安全组和 S3 端点"
       [ "$NAT_GATEWAY" != yes ] || plan "创建公有子网、互联网网关、弹性 IP 和 NAT 网关"
       return 0
     fi
-    rtb=$(aws ec2 create-route-table --region "$r" --vpc-id "$vpc" --tag-specifications "$(tags_spec route-table gpu-hunter)" --query RouteTable.RouteTableId --output text)
+    rtb=$(aws ec2 create-route-table --region "$r" --vpc-id "$vpc" --tag-specifications "$(tags_spec route-table "$PREFIX")" --query RouteTable.RouteTableId --output text)
     did "路由表 $rtb"
   else skip "路由表 $rtb"; fi
   for sub in $(private_subnets "$r" "$vpc" | jq -r '.[].SubnetId'); do
@@ -198,11 +199,11 @@ $azid $block $sub private"
     fi
   done
 
-  sg=$(first aws ec2 describe-security-groups --region "$r" --filters "Name=vpc-id,Values=$vpc" "Name=group-name,Values=gpu-hunter-access" --query 'SecurityGroups[0].GroupId' --output text)
+  sg=$(first aws ec2 describe-security-groups --region "$r" --filters "Name=vpc-id,Values=$vpc" "Name=group-name,Values=$PREFIX-access" --query 'SecurityGroups[0].GroupId' --output text)
   if [ -z "$sg" ]; then
-    if [ "$APPLY" -ne 1 ]; then plan "创建安全组 gpu-hunter-access"; sg=""; else
-      sg=$(aws ec2 create-security-group --region "$r" --group-name gpu-hunter-access --description "SSH from bastion; all traffic within group" \
-        --vpc-id "$vpc" --tag-specifications "$(tags_spec security-group gpu-hunter-access)" --query GroupId --output text)
+    if [ "$APPLY" -ne 1 ]; then plan "创建安全组 $PREFIX-access"; sg=""; else
+      sg=$(aws ec2 create-security-group --region "$r" --group-name "$PREFIX-access" --description "SSH from bastion; all traffic within group" \
+        --vpc-id "$vpc" --tag-specifications "$(tags_spec security-group "$PREFIX-access")" --query GroupId --output text)
       did "安全组 $sg"; fi
   else skip "安全组 $sg"; fi
   if [ -n "$sg" ]; then
@@ -217,7 +218,7 @@ $azid $block $sub private"
   if [ -n "$s3ep" ]; then skip "S3 网关端点"
   elif [ "$APPLY" -eq 1 ]; then
     aws ec2 create-vpc-endpoint --region "$r" --vpc-id "$vpc" --service-name "com.amazonaws.$r.s3" --vpc-endpoint-type Gateway \
-      --route-table-ids "$rtb" --tag-specifications "$(tags_spec vpc-endpoint gpu-hunter-s3)" >/dev/null
+      --route-table-ids "$rtb" --tag-specifications "$(tags_spec vpc-endpoint "$PREFIX-s3")" >/dev/null
     did "S3 网关端点"
   else plan "创建 S3 网关端点（免费）"; fi
 

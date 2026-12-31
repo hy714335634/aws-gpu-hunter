@@ -25,6 +25,18 @@ if [ -f "$CONFIG" ]; then
   PORT="${PORT:-${CONSOLE_PORT:-}}"
 fi
 export TABLE_REGION="${CONTROL_REGION:-${TABLE_REGION:-us-east-1}}"
+# 连哪一套部署：配置文件里的 DEPLOYMENT_ID（部署时写入）；没写时按控制面区域里唯一的状态表认
+case "${DEPLOYMENT_ID:-auto}" in
+  legacy) DEPLOYMENT_ID="" ;;
+  auto)
+    tables=$(aws ${PROFILE:+--profile "$PROFILE"} dynamodb list-tables --region "$TABLE_REGION" --output text \
+      --query "TableNames[?starts_with(@, 'gpu-hunter')]" 2>/dev/null | tr '\t' '\n' | grep -E '^gpu-hunter(-[a-z0-9]{4,8})?$') || tables=""
+    [ "$(printf '%s\n' "$tables" | grep -c .)" = 1 ] || {
+      echo "不知道要连哪套部署（${TABLE_REGION} 里的状态表: ${tables:-查不到}）。在 config.env 里写 DEPLOYMENT_ID（部署脚本会打印），或用 --config 指定部署时的配置文件" >&2
+      exit 1; }
+    DEPLOYMENT_ID=${tables#gpu-hunter}; DEPLOYMENT_ID=${DEPLOYMENT_ID#-} ;;
+esac
+export DEPLOYMENT_ID
 export GPU_HUNTER_ACCOUNT="${ACCOUNT_ID:-}"
 VENV="${VENV:-$ROOT/.venv}"
 if ! "$VENV/bin/python" -c 'import boto3' >/dev/null 2>&1; then

@@ -216,7 +216,7 @@ class RolePolicyTest(unittest.TestCase):
             stub.chmod(0o755)
             config = pathlib.Path(tmp) / "config.env"
             # 权限测试用收紧的 auto：检查限定条件确实跟着放行清单走
-            config.write_text('ACCOUNT_ID=222222222222\nALLOWED_FAMILIES=auto\nINSTANCE_PROFILE_ROLE=gpu-app\nEBS_KMS_KEY_ALIAS=alias/gpu-ebs\n'
+            config.write_text('ACCOUNT_ID=222222222222\nDEPLOYMENT_ID=t3st01\nALLOWED_FAMILIES=auto\nINSTANCE_PROFILE_ROLE=gpu-app\nEBS_KMS_KEY_ALIAS=alias/gpu-ebs\n'
                               'NOTIFY_TOPIC_ARNS=arn:aws:sns:us-east-1:222222222222:ops\n'
                               'CONSOLE_OPERATOR_ARNS=arn:aws:iam::222222222222:role/ops\n', encoding="utf-8")
             env = dict(os.environ, PATH=f"{tmp}{os.pathsep}{os.environ['PATH']}", POLICY_DIR=tmp)
@@ -225,6 +225,7 @@ class RolePolicyTest(unittest.TestCase):
             assert out.returncode == 0, out.stderr
             cls.roles = {f.stem: json.loads(f.read_text(encoding="utf-8"))["Statement"]
                          for f in pathlib.Path(tmp).glob("gpu-hunter-*.json")}
+            cls.roles = {name.replace("gpu-hunter-t3st01-", "gpu-hunter-"): found for name, found in cls.roles.items()}
 
     def actions(self, role, effect="Allow"):
         return {a for s in self.roles[role] if s["Effect"] == effect
@@ -275,7 +276,8 @@ class RolePolicyTest(unittest.TestCase):
             self.assertNotIn(action, controller)
         # 控制器只为释放超时未确认的超额实例终止实例，限本平台打了标签的
         release = self.statements("gpu-hunter-control", "ec2:TerminateInstances")[0]
-        self.assertEqual(release["Condition"]["StringEquals"], {"aws:ResourceTag/app": "gpu-hunter"})
+        self.assertEqual(release["Condition"]["StringEquals"],
+                         {"aws:ResourceTag/app": "gpu-hunter", "aws:ResourceTag/gpu-hunter:deployment": "t3st01"})
         operator = self.roles["gpu-hunter-operator-role"]
         self.assertNotIn("api-token", json.dumps(operator))
         self.assertNotIn("dynamodb:DeleteItem", self.actions("gpu-hunter-controller-role"))
@@ -286,7 +288,7 @@ class RolePolicyTest(unittest.TestCase):
         topics = ["arn:aws:sns:us-east-1:222222222222:gpu-hunter-*", "arn:aws:sns:us-east-1:222222222222:ops"]
         self.assertEqual(self.statements("gpu-hunter-controller-role", "sns:Publish")[0]["Resource"], topics)
         deny = self.statements("gpu-hunter-console-role", "ssm:GetParameter", "Deny")[0]
-        self.assertIn("arn:aws:ssm:us-east-1:222222222222:parameter/gpu-hunter/api-token", deny["NotResource"])
+        self.assertIn("arn:aws:ssm:us-east-1:222222222222:parameter/gpu-hunter-t3st01/api-token", deny["NotResource"])
         reserve = self.statements("gpu-hunter-control", "ec2:CreateCapacityReservation")[0]["Condition"]
         self.assertEqual(reserve["StringLikeIfExists"]["ec2:InstanceType"], ["g7e.*", "g7.*"])
         self.assertEqual(reserve["NumericLessThanEqualsIfExists"]["ec2:InstanceCount"], "1")

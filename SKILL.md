@@ -40,6 +40,7 @@ Ask for all of them in one message, show the defaults, and accept "use the defau
 | Instance families IAM allows | `ALLOWED_FAMILIES` | `all` GPU and accelerator families |
 | Regions to acquire capacity in | `REGIONS` | `all`: every supported Region enabled in the account |
 | VPC address range (a /18) | `VPC_CIDR` | `10.200.0.0/18` |
+| Deployment ID (in every resource name) | `DEPLOYMENT_ID` | `auto`: reuse the one in the control Region, or generate and save one |
 | Control-plane Region | `CONTROL_REGION` | `us-east-1` |
 | Bastion source IPs or CIDRs for SSH | `BASTION_CIDR` | empty: no SSH rule yet |
 | Internet egress through a NAT gateway per Region | `NAT_GATEWAY` | `no` (billed when `yes`) |
@@ -67,6 +68,7 @@ Check before writing the file:
 - Find the caller's IAM role ARN for `CONSOLE_OPERATOR_ARNS` with `aws iam get-role --role-name <name>` (SSO roles have a
   path). The local console does not work without it.
 - A custom AMI and its snapshots need the tag `app=gpu-hunter`, or launches are denied.
+- A second deployment in the same account needs its own `DEPLOYMENT_ID` and a non-overlapping `VPC_CIDR`.
 - The quota helper covers the "Running On-Demand G and VT instances" quota only (192 vCPUs per g7e/g7 48xlarge).
   Other families need their own quota.
 
@@ -103,12 +105,13 @@ topic) and the cost. After approval:
 ./deploy/deploy.sh --apply
 ```
 
-All Regions take about 8 to 16 minutes. The script is safe to rerun. Regions that fail (for example
+All Regions take about 8 to 16 minutes. The script writes the new deployment ID into `deploy/config.env`; keep that file, and
+tell the user the ID. The script is safe to rerun. Regions that fail (for example
 `VpcLimitExceeded`) are listed at the end and do not block the others.
 
 ## 6. After deployment
 
-- Give the user `deploy/out/network-<ID>.tsv` for VPC peering and routes. The scripts never create peering.
+- Give the user `deploy/out/network-<account>-<ID>.tsv` for VPC peering and routes. The scripts never create peering.
 - Start the console: `./deploy/run-local.sh` (add `--profile` if needed), or
   `./deploy/06-console.sh --instance-id <id> --apply` to install it on an instance.
 - If `INSTANCE_TYPES` is the default, have the user import `configs/g7e-g7-global.json` under
@@ -128,18 +131,28 @@ from a version without `NAT_GATEWAY`, check the upgrade notes in [docs/deploymen
 
 ```bash
 ./deploy/destroy.sh            # dry run
-./deploy/destroy.sh --apply    # after approval
+./deploy/destroy.sh --apply    # after approval; asks for the deployment ID on stdin
 ```
 
-It refuses while platform instances are running. Use `--terminate-instances` only if the user explicitly wants them
-terminated (it asks for the instance count). VPCs with peering connections are kept unless `--delete-peering` is given.
-The state table is backed up to `deploy/out/` first.
+Use the config file of that deployment. Show the dry run first: it names the deployment, its control Region, the instances
+and anything else found in the platform VPCs. `--apply` asks to type the deployment ID (and the instance count if instances
+will be terminated); pipe the answers only after the user approved that exact action.
+
+- It refuses while platform instances are running. Use `--terminate-instances` only if the user explicitly wants them
+  terminated.
+- It refuses when someone else's resources are in a platform VPC. Show the list to the user; add `-f` only if they confirm
+  every item can be deleted. `-f` never deletes other services' resources such as databases.
+- A "no deployment" or `VPC_CIDR` mismatch message means the wrong config file. Do not edit values to make it pass; ask the
+  user which file they deployed with.
+- VPCs with peering connections are kept unless `--delete-peering` (or `-f`) is given. The state table is backed up to
+  `deploy/out/` first.
 
 ## Troubleshooting
 
 | Symptom | Fix |
 |---|---|
 | Credentials belong to another account | Switch profile or fix `ACCOUNT_ID` |
+| `多套部署` or `没有部署` | Set `DEPLOYMENT_ID` / `CONTROL_REGION` to match the deployment listed in the message |
 | `VpcLimitExceeded` | Delete an unused VPC or raise the quota, then rerun |
 | `VcpuLimitExceeded` during acquisition | Request the G/VT quota (step 4) |
 | Region skipped as not enabled | `enable-regions`, then rerun the deploy |

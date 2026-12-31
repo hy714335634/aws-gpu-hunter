@@ -1,5 +1,5 @@
 """各区域的启动模板：查看版本、基于某个版本改出新版本、切换默认版本。
-只处理带 app=gpu-hunter 标签的模板；IAM 也只放行这些。
+只处理本部署的模板（app 和部署标签）；IAM 也只放行这些。
 
 用户数据里可以带 GPU 闲置探针（gpu_probe.sh）。用户自己的启动脚本和探针分成两段 MIME，
 控制台里只编辑自己那一段，改脚本不会把探针弄丢。
@@ -10,6 +10,7 @@ import re
 
 from botocore.exceptions import ClientError
 
+import deployment
 from userdata import (BOUNDARY, MIME_HEAD, PROBE_FILE, PROBE_MARK, USER_DATA_LIMIT, USER_PART,  # noqa: F401
                       Invalid, compose_user_data, probe_script, split_user_data)
 
@@ -18,13 +19,13 @@ AMI = re.compile(r"^(ami-[0-9a-f]{8,17}|resolve:ssm:/[A-Za-z0-9_.\-/]{3,500})$")
 EDITABLE = ("image_id", "key_name", "root_gb", "volume_type", "security_group_ids", "user_data",
             "metadata_hop_limit", "instance_profile", "gpu_probe", "reservation_preference")
 def list_templates(ec2):
-    found, kwargs = [], {"Filters": [{"Name": "tag:app", "Values": ["gpu-hunter"]}]}
+    found, kwargs = [], {"Filters": deployment.filters()}
     while True:
         resp = ec2.describe_launch_templates(**kwargs)
         found += [{"id": t["LaunchTemplateId"], "name": t["LaunchTemplateName"],
                    "default_version": t["DefaultVersionNumber"], "latest_version": t["LatestVersionNumber"],
                    "created_at": t["CreateTime"].isoformat() if t.get("CreateTime") else ""}
-                  for t in resp["LaunchTemplates"]]
+                  for t in resp["LaunchTemplates"] if deployment.mine(t)]
         if not resp.get("NextToken"):
             return sorted(found, key=lambda t: t["name"])
         kwargs["NextToken"] = resp["NextToken"]

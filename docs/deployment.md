@@ -12,6 +12,11 @@ peering and routes are yours; the scripts never create or delete them.
 | Control Region | DynamoDB table, controller Lambda, EventBridge Scheduler rule, SNS topic, console access token |
 | Console | One Python process on your machine or on an EC2 instance in the account. Closing it does not affect requests or notifications |
 
+Every deployment has a deployment ID. Table, function, state machine, IAM role, SNS topic and S3 bucket names are
+`gpu-hunter-<ID>-…`, and EC2 resources also carry the tag `gpu-hunter:deployment=<ID>`. Each deployment only touches its
+own resources, so one account can hold several. Deployments made before IDs existed (names `gpu-hunter-…`) are recognized
+on update and removal.
+
 ## Prerequisites
 
 - AWS CLI v2, `jq` and bash (AWS CloudShell has them; macOS bash 3.2 works).
@@ -34,6 +39,11 @@ CloudShell has no key, so set `PUBLIC_KEY` there. Invalid values stop the script
 before anything changes. Choose `VPC_CIDR` and `CONTROL_REGION` before the first deployment: changing them later requires
 removing the deployment. `VPC_CIDR` cannot be in 10.0.0.0/16 or 172.31.0.0/16, because AWS does not let a VPC add
 addresses from those ranges.
+
+`DEPLOYMENT_ID=auto` (default) reuses the deployment in the control Region of this account; if there is none, the first
+deploy generates a 6-character ID and writes it into the config file. For a second deployment in the same account, set a new
+value (4 to 8 lowercase letters and digits, at least one digit) and a `VPC_CIDR` that does not overlap. Keep the config file:
+updates, removal and the local console use it to find the deployment.
 
 If CloudShell cannot reach GitHub, run `./deploy/bundle.sh` on your machine and upload `gpu-hunter.tar.gz` with
 **Actions → Upload file**.
@@ -69,7 +79,7 @@ Region *n* gets the first /26 of the *n*-th /24 in `VPC_CIDR` (a second /26 when
 Zones). Every Availability Zone gets one private /28 subnet, which holds 11 instances. The launch template names no subnet:
 on each launch the launcher tries the subnets of the zones that offer the instance type, one after another.
 
-`deploy/out/network-<ID>.tsv` lists each Region's VPC ID, CIDR, route table, security group and NAT public IP. For each
+`deploy/out/network-<account>-<ID>.tsv` lists each Region's VPC ID, CIDR, route table, security group and NAT public IP. For each
 Region you use:
 
 1. Create a peering connection between the bastion VPC and the Region's VPC and accept it.
@@ -98,16 +108,19 @@ NAT traffic is blocked; the script warns but does not change account settings.
 
 ## IAM roles
 
+Role names start with the deployment prefix, written `…-` below (`gpu-hunter-<ID>-`). Permissions cover only this deployment's
+table, functions and tagged resources.
+
 | Role | Used by | Allows |
 |---|---|---|
-| `gpu-hunter-worker-role` | Launcher Lambda | Start the allowed instance types in this project's private subnets, security groups and launch templates, from Amazon AMIs or yours tagged `app=gpu-hunter`; no public IP, no IMDSv1; no writes to settings, catalog or audit log |
-| `gpu-hunter-controller-role` | Controller Lambda | The state table and its stream, assume `gpu-hunter-control`, publish to allowed topics, read the webhook URL |
-| `gpu-hunter-control` | Controller, for EC2 work | Describe calls, create, bind and cancel reservations, read probe output, start the Region loops, terminate this project's instances (unconfirmed surplus) |
-| `gpu-hunter-console-role` | Console on EC2 (instance role) | The state table, assume `gpu-hunter-console-control`, list topics, read the console token |
-| `gpu-hunter-operator-role` | People in `CONSOLE_OPERATOR_ARNS`, running the console locally | As above, without the token |
-| `gpu-hunter-console-control` | Console, for EC2 work | Describe calls, launch template versions, release this project's instances, EC2 vCPU quota requests |
-| `gpu-hunter-sfn-role` | Step Functions | Invoke the launcher, start the next loop execution |
-| `gpu-hunter-scheduler-role` | EventBridge Scheduler | Invoke the controller |
+| `…-worker-role` | Launcher Lambda | Start the allowed instance types in this project's private subnets, security groups and launch templates, from Amazon AMIs or yours tagged `app=gpu-hunter`; no public IP, no IMDSv1; no writes to settings, catalog or audit log |
+| `…-controller-role` | Controller Lambda | The state table and its stream, assume `…-control`, publish to allowed topics, read the webhook URL |
+| `…-control` | Controller, for EC2 work | Describe calls, create, bind and cancel reservations, read probe output, start the Region loops, terminate this project's instances (unconfirmed surplus) |
+| `…-console-role` | Console on EC2 (instance role) | The state table, assume `…-console-control`, list topics, read the console token |
+| `…-operator-role` | People in `CONSOLE_OPERATOR_ARNS`, running the console locally | As above, without the token |
+| `…-console-control` | Console, for EC2 work | Describe calls, launch template versions, release this project's instances, EC2 vCPU quota requests |
+| `…-sfn-role` | Step Functions | Invoke the launcher, start the next loop execution |
+| `…-scheduler-role` | EventBridge Scheduler | Invoke the controller |
 
 Audit log entries can only be added, never changed or deleted. `PERMISSIONS_BOUNDARY` sets a permissions boundary on all of them. The boundary must allow what the table lists, or the
 platform stops working. With `EBS_KMS_KEY_ALIAS`, the launcher role also gets use of the key with that alias.
@@ -126,8 +139,9 @@ deployment used it).
 ## Console
 
 **Local:** put your IAM role or user ARN in `CONSOLE_OPERATOR_ARNS` before deploying (administrators too), then run
-`./deploy/run-local.sh --profile <profile>` and open the printed URL. The console assumes `gpu-hunter-operator-role` with
-your credentials and does everything with that role. It reads `CONTROL_REGION` and `ACCOUNT_ID` from `deploy/config.env`.
+`./deploy/run-local.sh --profile <profile>` and open the printed URL. The console assumes `gpu-hunter-<ID>-operator-role`
+with your credentials and does everything with that role. It reads the deployment ID, `CONTROL_REGION` and `ACCOUNT_ID` from
+`deploy/config.env` (or the file given with `--config`).
 If you change `CONSOLE_OPERATOR_ARNS` later, run `./deploy/01-iam.sh --apply`.
 
 **On EC2** (from CloudShell, over SSM, no SSH needed): an Amazon Linux 2023 instance in this account that can reach AWS
@@ -146,7 +160,7 @@ Set `NOTIFY_EMAILS` or choose a topic in the console, then confirm the subscript
 to topics named `gpu-hunter-*` in the control Region and to the ARNs in `NOTIFY_TOPIC_ARNS`. For a chat webhook:
 
 ```bash
-aws ssm put-parameter --region <CONTROL_REGION> --name /gpu-hunter/webhook-url --type SecureString --value '<webhook URL>'
+aws ssm put-parameter --region <CONTROL_REGION> --name /gpu-hunter-<ID>/webhook-url --type SecureString --value '<webhook URL>'
 ```
 
 ## Operating notes
@@ -170,6 +184,9 @@ created once; manage later versions in the console. Console defaults such as `ID
 written at the first deploy; a later deploy overwrites a setting changed in the console only if its value in `config.env`
 changed.
 
+From a version without deployment IDs: just run the deploy again. It recognizes the old deployment and keeps its names. If
+the same control Region also holds a deployment with an ID, set `DEPLOYMENT_ID=legacy` for the old one.
+
 From a version that requested every 30 seconds: the launcher now runs continuously while there is demand (worker timeout
 15 minutes). `POLL_INTERVAL_SECONDS` defaults to 1; a console interval still at the old default moves to 1. The controller
 role gains permission to terminate unconfirmed surplus instances.
@@ -187,19 +204,36 @@ When upgrading a deployment made before the narrower IAM policies:
 ## Remove
 
 ```bash
-./deploy/destroy.sh                 # dry run
-./deploy/destroy.sh --apply
+./deploy/destroy.sh                 # dry run: lists what would be deleted
+./deploy/destroy.sh --apply         # asks you to type the deployment ID
 ```
 
-Refuses while platform instances are running (`--terminate-instances` asks for the count). Deletes only resources created by
-this project. Regions whose VPC has peering connections keep their network unless `--delete-peering` is given; NAT
-gateways, Elastic IPs, public subnets and internet gateways are removed either way. The state
-table is backed up to `deploy/out/` before deletion; `--keep-data` keeps it. `--region` removes only those Regions.
+Use the config file you deployed with (add `--config` if you used one).
+
+- Deletes only this deployment's resources, checking their tags first: each Region's VPC and network resources, key pair,
+  launch template, Lambda, state machine, log group and Capacity Reservations, then the control Region's DynamoDB table,
+  controller, schedule, SNS topic, access token, artifact bucket and IAM roles. The table is backed up to `deploy/out/`
+  first; `--keep-data` keeps it.
+- Stops without deleting anything when the config file does not match a deployment: wrong account, no such deployment in the
+  control Region, a `DEPLOYMENT_ID` that belongs to another control Region, or VPCs whose ranges do not match `VPC_CIDR`. The
+  message lists the deployments in the account.
+- Refuses while platform instances are running; `--terminate-instances` terminates them (asks for the count).
+- If someone else's resources sit in a platform VPC (instances, network interfaces, endpoints, load balancers, gateways,
+  subnets, security groups, route tables and so on), it lists them and stops without deleting anything. Add `-f` once you have
+  checked that they can go; peering connections go too. Network interfaces of other services (such as RDS or ElastiCache) are
+  never forced: delete their resources in that service first. `-f` only detaches other people's internet and VPN gateways,
+  and keeps the Elastic IPs of their NAT gateways and EFS file systems.
+- Regions whose VPC has peering connections keep their network unless `--delete-peering` is given; NAT gateways, Elastic IPs,
+  public subnets and internet gateways are removed either way.
+- Data volumes left behind because a launch template no longer deletes them with the instance are listed, not deleted.
+- `--region` (repeatable) removes only those Regions and keeps the control plane.
 
 ## Troubleshooting
 
 | Symptom | Action |
 |---|---|
+| Removal says there is no deployment, or `VPC_CIDR` does not match | Check that `--config` points at the file used to deploy; the message lists the deployments in the account |
+| Removal lists other resources in a platform VPC | Handle them, or add `-f` once you know they can go |
 | `VpcLimitExceeded` | Delete an unused VPC or raise the quota, then rerun |
 | `VcpuLimitExceeded` when requesting instances | Request the G/VT quota |
 | Default EBS encryption uses a customer managed KMS key | Set `EBS_KMS_KEY_ALIAS` to that key's alias and rerun the deploy |

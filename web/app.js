@@ -4,7 +4,7 @@
   "use strict";
 
   var S = { session: null, view: null, arg: null, frame: null, summary: null, timer: null, lastLoad: 0,
-            lastSummary: 0, loading: false, cache: {} };
+            lastSummary: 0, cache: {}, data: {}, inflight: {}, loading: {}, writes: 0, shown: null, fresh: false };
   var $ = function (id) { return document.getElementById(id); };
   var store = {
     get: function (k, d) { try { var v = localStorage.getItem("gh-" + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
@@ -105,6 +105,8 @@
   /* ---------- 接口 ---------- */
   function key() { return sessionStorage.getItem("gh-key") || ""; }
   function api(method, path, body) {
+    var write = method !== "GET" && path !== "preflight";
+    if (write) forget();
     return fetch("api/" + path, { method: method, headers: { "x-gpu-token": key(), "x-gpu-actor": encodeURIComponent(store.get("actor", "")), "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined })
       .then(function (r) {
         return r.json().catch(function () { return {}; }).then(function (data) {
@@ -113,7 +115,32 @@
           if (!r.ok) throw new Error(data.error || ("请求失败 " + r.status));
           return data;
         });
+      }).finally(function () { if (write) forget(); });
+  }
+
+  /* ---------- 页面数据：切换时先显示上次读到的，再刷新 ---------- */
+  function forget() { S.writes++; S.data = {}; }   // 有写入后旧数据不再可信
+  function viewKey(name, arg) { return name + "/" + (arg || ""); }
+  /* 同一页面的数据同时只请求一次；读的过程中有写入，结果不留 */
+  function fetchView(name, arg) {
+    var id = viewKey(name, arg), writes = S.writes, running = S.inflight[id];
+    if (running && running.writes === writes) return running.promise;
+    var promise = VIEWS[name].load().then(function (d) {
+      if (writes === S.writes) S.data[id] = { data: d, at: new Date() };
+      return d;
+    }).finally(function () { if (S.inflight[id] && S.inflight[id].promise === promise) delete S.inflight[id]; });
+    S.inflight[id] = { promise: promise, writes: writes };
+    return promise;
+  }
+  /* 进来后趁空闲把各页面先读一遍，第一次切过去也不用等。设置页的表单只建一次，不用缓存 */
+  function warm() {
+    NAV.reduce(function (chain, item) {
+      var name = item[0];
+      return chain.then(function () {
+        if (VIEWS[name].keep === false || S.data[viewKey(name)] || !S.session.connected || document.hidden) return null;
+        return fetchView(name).catch(function () {});
       });
+    }, Promise.resolve());
   }
   var toastBox = $("toasts");
   /* 弹层在浏览器的最上层，会挡住页面上的提示，所以提示框跟着挪进当前弹层 */
@@ -802,8 +829,12 @@
   }
 
   /* ================================================================ 新建任务 */
+  function recentCatalog() {   // 这里只用到机型清单，一分钟内读过就直接用
+    var kept = S.data[viewKey("catalog")];
+    return kept && Date.now() - kept.at < 60000 ? Promise.resolve(kept.data) : fetchView("catalog");
+  }
   function newRequest() {
-    loadDrawer("新建任务", api("GET", "catalog"), function (cat) {
+    loadDrawer("新建任务", recentCatalog(), function (cat) {
       var types = cat.types.filter(function (t) { return t.enabled; });
       if (!types.length) return drawer("新建任务", h("div", { class: "empty" }, "机型目录是空的。先添加机型。", h("a", { href: "#/catalog", onclick: function () { $("drawer").close(); } }, "去添加")));
       var last = store.get("form", {});
@@ -1057,11 +1088,11 @@
   /* ================================================================ 启动模板 */
   var templatesView = {
     title: "启动模板", poll: 0,
-    load: function () { return api("GET", "templates"); },
+    load: function () { var fresh = S.fresh; S.fresh = false; return api("GET", "templates" + (fresh ? "?fresh=1" : "")); },
     mount: function (root) {
       var box = h("div"), last = null;
       fill(root, h("div", { class: "toolbar" }, h("p", { class: "hint grow" }, "每个区域一个默认模板，机型在发起请求时指定。改动生成新版本，旧版本保留可切回。"),
-        btn("批量修改", function () { if (last) bulkDrawer(last); }, "", "sliders"), btn("刷新", function () { refreshNow(); }, "", "refresh")), h("section", { class: "panel" }, box));
+        btn("批量修改", function () { if (last) bulkDrawer(last); }, "", "sliders"), btn("刷新", function () { S.fresh = true; forget(); refreshNow(); }, "", "refresh")), h("section", { class: "panel" }, box));
       function draw() {
         var rows = last.regions;
         fill(box, rows.length ? h("div", { class: "tw" }, h("table", {}, h("thead", {}, h("tr", {}, ["区域", "模板", "默认版本", "最新版本", "申请使用版本", ""].map(function (c) { return h("th", {}, c); }))),
@@ -1212,7 +1243,7 @@
 
   /* ================================================================ 设置 */
   var settingsView = {
-    title: "设置", poll: 0,
+    title: "设置", poll: 0, keep: false,
     load: function () { return Promise.all([api("GET", "settings"), api("GET", "audit")]); },
     mount: function (root) {
       var boxes = { run: h("div", { class: "body stack" }), idle: h("div", { class: "body stack" }), notify: h("div", { class: "body stack" }), io: h("div", { class: "body stack" }), conn: h("div", { class: "body stack" }), audit: h("div") };
@@ -1247,9 +1278,9 @@
         if (chosen && common.indexOf(chosen.split(":")[3]) < 0) common.push(chosen.split(":")[3]);
         var region = select(common.map(function (r) { return [r, r]; }), chosen ? chosen.split(":")[3] : S.session.region, function () { loadTopics(); }, "主题所在区域");
         var topics = h("div", { class: "stack" });
-        function loadTopics() {
+        function loadTopics(fresh) {
           fill(topics, h("div", { class: "skeleton" }));
-          api("GET", "sns/topics?region=" + region.value).then(function (d) {
+          api("GET", "sns/topics?region=" + region.value + (fresh ? "&fresh=1" : "")).then(function (d) {
             var list = d.topics.slice();
             if (chosen && chosen.split(":")[3] === d.region && !list.some(function (t) { return t.arn === chosen; })) list.unshift({ arn: chosen, name: chosen.split(":").pop(), subscriptions: null });
             fill(topics, h("div", { class: "picker", style: { gridTemplateColumns: "1fr" } }, h("label", {}, h("input", { type: "radio", name: "topic", value: "", checked: !chosen, onchange: function () { chosen = ""; } }), "不发 SNS"),
@@ -1267,10 +1298,10 @@
         var longrun = num(n.longrun_hours, 0, 720), result = h("div");
         function showResult(t) { fill(result, t ? h("div", { class: "alert " + (t.ok ? "info" : "error") }, icon(t.ok ? "check" : "alert"), h("span", {}, (t.ok ? "测试消息已发到 " + t.topic_arn.split(":").pop() : "发送失败：" + t.error) + "（" + clock(t.at) + "）")) : null); }
         showResult(s.last_test);
-        fill(boxes.notify, h("div", { class: "row" }, field("主题所在区域", region), btn("刷新主题", loadTopics, "small", "refresh")), topics,
+        fill(boxes.notify, h("div", { class: "row" }, field("主题所在区域", region), btn("刷新主题", function () { loadTopics(true); }, "small", "refresh")), topics,
           h("div", { class: "field" }, h("span", {}, "发哪些事件"), h("div", { class: "checks" }, events.map(function (e, i) { return h("label", {}, checks[i], e[1]); }))),
           h("div", { class: "form-grid" }, field("每日汇总（本地时间）", digest, "列出运行中的实例、时长和费用"), field("运行超过多少小时提醒（0 不提醒）", longrun)),
-          h("p", { class: "hint" }, "超额实例的确认提醒和自动释放通知总会发送。群机器人（飞书、企业微信、钉钉、Slack）的地址是密钥，用 aws ssm put-parameter 写到 /gpu-hunter/webhook-url。"), result,
+          h("p", { class: "hint" }, "超额实例的确认提醒和自动释放通知总会发送。群机器人（飞书、企业微信、钉钉、Slack）的地址是密钥，用 aws ssm put-parameter 写到 /" + (s.deployment_id ? "gpu-hunter-" + s.deployment_id : "gpu-hunter") + "/webhook-url。"), result,
           h("div", { class: "row end" }, btn("发送测试消息", function (e) {
             var button = e.currentTarget, before = settings.last_test ? settings.last_test.at : "";
             if (!chosen) return toast("先选一个主题", true);
@@ -1327,6 +1358,7 @@
         var actor = h("input", { value: store.get("actor", ""), placeholder: "您的名字", maxlength: 64, onchange: function (e) { store.set("actor", e.target.value.trim()); toast("操作记录将署名 " + (e.target.value.trim() || "未署名")); } });
         var v = S.session;
         fill(boxes.conn, h("dl", { class: "kv" }, h("dt", {}, "运行方式"), h("dd", {}, v.mode === "local" ? "本机" : "云上（实例角色）"), h("dt", {}, "身份"), h("dd", { class: "mono" }, v.identity ? v.identity.arn : "—"),
+          h("dt", {}, "部署 ID"), h("dd", { class: "mono" }, s.deployment_id || "旧版本部署（无 ID）"),
           h("dt", {}, "账号"), h("dd", { class: "mono" }, s.account || "—"), h("dt", {}, "状态表"), h("dd", { class: "mono" }, s.table),
           h("dt", {}, "允许的机型"), h("dd", { class: "mono" }, s.allowed_families.join(" ")), h("dt", {}, "控制器心跳"), h("dd", {}, s.watchdog_at ? ago(s.watchdog_at) : "从未运行")),
           checklist(v.checks), h("div", { class: "row" }, btn(v.mode === "local" ? "切换 profile" : "重新检查", function () { showConnect(true); }, "", "refresh")),
@@ -1366,14 +1398,25 @@
       if (active) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
     });
     var root = $("view");
-    fill(root, skeleton());
     var holder = h("div", { class: "stack" });
     S.frame = null;
     var frame = VIEWS[name].mount(holder);
-    S.pending = { frame: frame, holder: holder, view: name, arg: arg };
+    var kept = VIEWS[name].keep !== false && S.data[viewKey(name, arg)];
+    S.shown = null;
+    if (kept) {   // 先显示上次读到的，新数据到了再更新
+      fill(root, holder);
+      S.frame = frame; S.pending = null;
+      frame.update(kept.data);
+      stamp(kept.at);
+      S.shown = { json: JSON.stringify(kept.data), writes: S.writes };
+    } else {
+      fill(root, skeleton());
+      S.pending = { frame: frame, holder: holder, view: name, arg: arg };
+    }
     window.scrollTo(0, 0);
     tick();
   }
+  function stamp(at) { $("updated").textContent = "更新于 " + at.toLocaleTimeString("zh-CN", { hour12: false }); }
   function busy() { // 正在输入时暂停刷新。下拉框不算：选完焦点还停在上面，算进去刷新就一直停着
     var a = document.activeElement;
     return openMenu || (a && $("view").contains(a) && /^(INPUT|TEXTAREA)$/.test(a.tagName) && a.type !== "search" && a.type !== "checkbox" && a.type !== "radio");
@@ -1382,20 +1425,22 @@
     clearTimeout(S.timer);
     S.timer = setTimeout(tick, 1000);
     if (!S.session || !S.session.connected || document.hidden || !S.view) return;
-    var now = Date.now(), view = VIEWS[S.view];
-    if (!S.loading && (S.lastLoad === 0 || (view.poll && now - S.lastLoad >= view.poll && !busy()))) {
-      S.loading = true; S.lastLoad = now;
-      var target = S.view, arg = S.arg;
-      view.load().then(function (d) {
+    var now = Date.now(), view = VIEWS[S.view], target = S.view, arg = S.arg, id = viewKey(target, arg);
+    if (!S.loading[id] && (S.lastLoad === 0 || (view.poll && now - S.lastLoad >= view.poll && !busy()))) {
+      S.loading[id] = true; S.lastLoad = now;   // 按页面记，别的页面读得慢不挡这一页
+      fetchView(target, arg).then(function (d) {
         if (S.view !== target || S.arg !== arg) return;
         if (S.pending && S.pending.view === target) { fill($("view"), S.pending.holder); S.frame = S.pending.frame; S.pending = null; }
-        S.frame.update(d);
-        $("updated").textContent = "更新于 " + new Date().toLocaleTimeString("zh-CN", { hour12: false });
+        /* 不轮询的页面：数据和刚显示的缓存一样就不重画，免得打断正在填的内容 */
+        var same = !view.poll && S.shown && S.shown.writes === S.writes && S.shown.json === JSON.stringify(d);
+        S.shown = null;
+        if (!same) S.frame.update(d);
+        stamp(new Date());
       }).catch(function (e) {
-        if (S.view !== target) return;
+        if (S.view !== target || S.arg !== arg) return;
         $("updated").textContent = "刷新失败";
         if (S.pending && !e.silent) fill($("view"), h("div", { class: "panel" }, h("div", { class: "empty" }, e.message, btn("重试", function () { route(); }))));
-      }).finally(function () { S.loading = false; if (S.view !== target || S.arg !== arg) { S.lastLoad = 0; tick(); } });
+      }).finally(function () { delete S.loading[id]; });
     }
     if (now - S.lastSummary >= 10000) {
       S.lastSummary = now;
@@ -1429,7 +1474,7 @@
     var input = h("input", { type: "password", autocomplete: "off", "aria-label": "访问令牌" });
     var form = h("form", { class: "stack", onsubmit: function (e) { e.preventDefault(); sessionStorage.setItem("gh-key", input.value.trim()); start(); } },
       h("label", { class: "field" }, h("span", {}, "访问令牌"), input), h("button", { type: "submit", class: "btn primary" }, "进入控制台"));
-    gate([h("h1", {}, "GPU 容量管理控制台"), h("p", { class: "hint" }, "本机运行时，用启动时终端里打印的地址打开（地址里带密钥）。云上运行时，令牌在控制面区域（默认 us-east-1）的 SSM 参数 /gpu-hunter/api-token。"), form]);
+    gate([h("h1", {}, "GPU 容量管理控制台"), h("p", { class: "hint" }, "本机运行时，用启动时终端里打印的地址打开（地址里带密钥）。云上运行时，令牌在控制面区域（默认 us-east-1）的 SSM 参数 /gpu-hunter-<部署 ID>/api-token，部署脚本会打印完整命令。"), form]);
     input.focus();
   }
   function showConnect(force) {
@@ -1456,8 +1501,10 @@
       $("nav").append(h("a", { href: "#/" + n[0], dataset: { view: n[0] } }, icon(n[2]), n[1], n[0] === "requests" ? h("span", { class: "count", hidden: true }) : null));
     });
     S.lastSummary = 0;
+    forget();
     paintWho();
     route();
+    setTimeout(warm, 800);
   }
   function start() {
     var m = location.hash.match(/key=([^&]+)/);

@@ -7,7 +7,7 @@ export AWS_PAGER=""
 DEPLOY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(dirname "$DEPLOY_DIR")"
 APP="gpu-hunter"
-TABLE_NAME="gpu-hunter"
+DEPLOY_TAG="gpu-hunter:deployment"
 PARALLEL="${PARALLEL:-6}"
 BASTION_RULE="gpu-hunter bastion"   # 安全组规则说明，重跑时只动带这个说明的规则
 # ALLOWED_FAMILIES=all 时放行的 GPU 和加速机型系列，和 src/console/api.py 的 LAUNCHABLE 一致（测试里校验）
@@ -68,7 +68,8 @@ parse_vpc_cidr() {
     { [ "$a" -eq 192 ] && [ "$b" -eq 168 ]; } || { [ "$a" -eq 100 ] && [ "$b" -ge 64 ] && [ "$b" -le 127 ]; }; } ||
     die "VPC_CIDR 要用私有地址段（10/8、172.16/12、192.168/16 或 100.64/10）: $VPC_CIDR"
   # 可用区超过 4 个和开 NAT 时要给 VPC 追加网段，AWS 不允许从这两段追加
-  { { [ "$a" -eq 10 ] && [ "$b" -eq 0 ]; } || { [ "$a" -eq 172 ] && [ "$b" -eq 31 ]; }; } &&
+  # 拆除时不查：早期版本允许过这两段，那样部署的环境也要能拆
+  [ -n "${TEARDOWN:-}" ] || ! { { [ "$a" -eq 10 ] && [ "$b" -eq 0 ]; } || { [ "$a" -eq 172 ] && [ "$b" -eq 31 ]; }; } ||
     die "VPC_CIDR 不能在 10.0.0.0/16 或 172.31.0.0/16 里（AWS 不允许从这两段给 VPC 追加网段）: $VPC_CIDR"
   CIDR_PREFIX="$a.$b" CIDR_THIRD=$c
 }
@@ -88,7 +89,12 @@ load_config() {
   require ACCOUNT_ID
   case "$ACCOUNT_ID" in [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) ;; *) die "ACCOUNT_ID 必须是 12 位数字: $ACCOUNT_ID" ;; esac
   command -v jq >/dev/null || die "需要 jq"
-  KEY_NAME="${KEY_NAME:-gpu-hunter}"
+  KEY_NAME="${KEY_NAME:-auto}"
+  DEPLOYMENT_ID="${DEPLOYMENT_ID:-auto}"
+  case "$DEPLOYMENT_ID" in
+    auto|legacy) ;;
+    *) valid_id "$DEPLOYMENT_ID" || die "DEPLOYMENT_ID 要写 auto，或 4 到 8 位小写字母和数字且至少有一个数字: $DEPLOYMENT_ID" ;;
+  esac
   CONTROL_REGION="${CONTROL_REGION:-us-east-1}"
   [ -n "$(slot_of "$CONTROL_REGION")" ] || die "CONTROL_REGION 不在支持的区域清单内: $CONTROL_REGION"
   REGIONS="${REGIONS:-all}"; REGIONS="${REGIONS//,/ }"; [ "$REGIONS" != all ] || REGIONS=""
@@ -112,6 +118,8 @@ int_range() { # int_range 名称 值 最小 最大
   { [ "$((10#$2))" -ge "$3" ] && [ "$((10#$2))" -le "$4" ]; } || die "$1 要在 $3 到 $4 之间: $2"
 }
 matches() { grep -Eq "$2" <<<"$1"; }
+# 部署 ID 至少带一个数字，这样不会和 console、control、worker 这些资源名里的词撞上
+valid_id() { matches "$1" '^[a-z0-9]{4,8}$' && matches "$1" '[0-9]'; }
 
 load_options() {
   local t p hit add fams explicit
@@ -274,6 +282,182 @@ allowed_topics_json() { # 通知只能发到平台自己的主题和 NOTIFY_TOPI
     '[$own] + ($more | split(" ") | map(select(length > 0)))'
 }
 
+# ---------- 部署标识 ----------
+# 同一账号可以有几套部署。资源名是 gpu-hunter-<ID>-…，EC2 资源另打标签 gpu-hunter:deployment=<ID>。
+# 旧版本部署没有 ID（配置里写作 legacy），资源名是 gpu-hunter-…
+PREFIX="" TABLE_NAME="" MINE="[]" DEPLOY_NEW=0 CONTROL_FOUND=1 WANTED_ID=""
+OURS=()
+set_deployment() { # set_deployment <ID|legacy>
+  DEPLOYMENT_ID="$1"; [ "$1" != legacy ] || DEPLOYMENT_ID=""
+  PREFIX="$APP${DEPLOYMENT_ID:+-$DEPLOYMENT_ID}"
+  TABLE_NAME="$PREFIX"
+  [ "$KEY_NAME" != auto ] || KEY_NAME="$PREFIX"
+  # OURS 用在 describe 的 --filters，MINE 接在 --query 的列表后面：只认本部署的资源。旧版本部署要排除带部署标签的
+  OURS=("Name=tag:app,Values=$APP")
+  if [ -n "$DEPLOYMENT_ID" ]; then
+    OURS+=("Name=tag:$DEPLOY_TAG,Values=$DEPLOYMENT_ID"); MINE="[]"
+  else
+    MINE="| [?length(Tags[?Key=='$DEPLOY_TAG'] || \`[]\`)==\`0\`]"   # 竖线让过滤作用在整个列表上
+  fi
+}
+deployment_label() { echo "${DEPLOYMENT_ID:-legacy}"; }
+lines() { tr '\t' '\n' | grep -v -e '^$' -e '^None$' || true; } # text 输出一行一个
+
+# 各服务查标签的输出格式不同，统一成 {键:值} 后核对是不是本部署建的
+tags_mine() {
+  jq -e --arg app "$APP" --arg key "$DEPLOY_TAG" --arg id "$DEPLOYMENT_ID" '
+    (.Tags // .tags // .TagList // .TagSet // {})
+    | (if type == "array" then map({(.Key // .key): (.Value // .value)}) | add // {} else . end)
+    | .app == $app and (.[$key] // "") == $id' >/dev/null 2>&1
+}
+owned() { # owned <查标签的 aws 命令...>。查不到标签按出错停下：当成“不是本部署的”会漏删或误报
+  local out err message
+  err=$(mktemp)
+  if ! out=$("$@" --output json 2>"$err"); then
+    message=$(cat "$err"); rm -f "$err"
+    case "$message" in *NoSuchTagSet*) return 1 ;; esac   # 桶上一个标签都没有
+    die "查不到标签，无法确认是不是本部署的资源（$*）: $message"
+  fi
+  rm -f "$err"
+  tags_mine <<<"$out"
+}
+not_ours() {
+  die "$1 已经存在，但没有本部署的标签（app=${APP}${DEPLOYMENT_ID:+，$DEPLOY_TAG=$DEPLOYMENT_ID}）。不覆盖别人的资源：换一个 DEPLOYMENT_ID，或先处理掉同名资源"
+}
+
+legacy_control_region() { # 旧版本没记控制面区域：从控制器角色策略里的状态表 ARN 读
+  local doc
+  doc=$(aws iam get-role-policy --role-name "$APP-controller-role" --policy-name "$APP-controller-role" --output json 2>/dev/null) || return 0
+  jq -r '[.PolicyDocument.Statement[].Resource | if type == "array" then .[] else . end | strings
+    | select(test(":table/gpu-hunter($|/)")) | split(":")[3]][0] // empty' <<<"$doc"
+}
+# 本平台的角色名 → 部署 ID 或 legacy；别的角色名返回非 0
+role_label() {
+  local suffix rest
+  for suffix in console-control console-role operator-role controller-role scheduler-role worker-role sfn-role control; do
+    case "$1" in
+      "$APP-$suffix") echo legacy; return 0 ;;
+      "$APP-"*"-$suffix")
+        rest=${1#"$APP-"}; rest=${rest%"-$suffix"}
+        if valid_id "$rest"; then echo "$rest"; return 0; fi ;;
+    esac
+  done
+  return 1
+}
+# 账号里的全部部署。IAM 是全局服务，看得到所有区域的。每行: ID 控制面区域 VPC网段（不知道写 -）
+# 按任意一个角色认：部署中途停下时可能只建了一部分
+deployments() {
+  local roles role label pairs="" anchor tags region cidr
+  roles=$(aws iam list-roles --output text --query "Roles[?starts_with(RoleName, '$APP-')].RoleName") || return 1
+  for role in $(lines <<<"$roles"); do
+    label=$(role_label "$role") || continue
+    pairs="$pairs$label $role"$'\n'
+  done
+  for label in $(awk 'NF{print $1}' <<<"$pairs" | sort -u); do
+    anchor="$APP-$label-control"; [ "$label" != legacy ] || anchor="$APP-control"   # 控制面区域和网段记在这个角色上
+    grep -qx "$label $anchor" <<<"$pairs" || anchor=$(awk -v l="$label" '$1 == l {print $2; exit}' <<<"$pairs")
+    tags=$(aws iam list-role-tags --role-name "$anchor" --output json | jq -c '.Tags | map({(.Key): .Value}) | add // {}') || return 1
+    [ "$(jq -r '.app // ""' <<<"$tags")" = "$APP" ] || continue
+    region=$(jq -r '."gpu-hunter:control-region" // ""' <<<"$tags")
+    cidr=$(jq -r '."gpu-hunter:vpc-cidr" // ""' <<<"$tags")
+    [ -n "$region" ] || [ "$label" != legacy ] || region=$(legacy_control_region)
+    echo "$label ${region:--} ${cidr:--}"
+  done
+}
+# 控制面区域里本平台的状态表。部署或拆除到一半时角色可能不在，表还在
+tables_here() {
+  local names name label tag
+  names=$(aws dynamodb list-tables --region "$CONTROL_REGION" --output text --query "TableNames[?starts_with(@, '$APP')]") || return 1
+  for name in $(lines <<<"$names"); do
+    case "$name" in
+      "$APP") label=legacy ;;
+      "$APP"-*) label=${name#"$APP-"}; valid_id "$label" || continue ;;
+      *) continue ;;
+    esac
+    tag=$(first aws dynamodb list-tags-of-resource --region "$CONTROL_REGION" \
+      --resource-arn "arn:aws:dynamodb:$CONTROL_REGION:$ACCOUNT_ID:table/$name" \
+      --query "Tags[?Key=='app'].Value | [0]" --output text) || return 1
+    [ "$tag" != "$APP" ] || echo "$label"
+  done
+}
+list_deployments() { # deployments 的输出 → 给人看的清单
+  local label region cidr
+  if [ -z "$1" ]; then log "  这个账号里没有任何部署。"; return 0; fi
+  log "  这个账号现有的部署:"
+  while read -r label region cidr; do log "    $label  控制面区域 $region  VPC_CIDR $cidr"; done <<<"$1"
+}
+has_vpcs() { # 任一已启用区域还有本部署的 VPC
+  local r tmp n=0 found=1
+  tmp=$(mktemp -d)
+  for r in $(aws ec2 describe-regions --region us-east-1 --query 'Regions[].RegionName' --output text); do
+    [ -n "$(slot_of "$r")" ] || continue
+    aws ec2 describe-vpcs --region "$r" --filters "${OURS[@]}" --query "Vpcs$MINE.VpcId" --output text >"$tmp/$r" 2>/dev/null &
+    n=$((n + 1)); [ $((n % PARALLEL)) -ne 0 ] || wait
+  done
+  wait
+  if grep -qs vpc- "$tmp"/*; then found=0; fi
+  rm -rf "$tmp"
+  return $found
+}
+new_id() { local id; while :; do id=$(openssl rand -hex 3); if [[ "$id" =~ [0-9] ]]; then echo "$id"; return 0; fi; done; }
+remember_deployment() { # 写回配置文件：之后的部署、拆除和本机控制台都认它
+  local tmp label
+  label=$(deployment_label); tmp=$(mktemp)
+  awk -v line="DEPLOYMENT_ID=$label" '/^DEPLOYMENT_ID=/ { if (!done) print line; done = 1; next } { print }
+    END { if (!done) print line }' "$CONFIG_FILE" >"$tmp" && cat "$tmp" >"$CONFIG_FILE" ||
+    die "写不进 ${CONFIG_FILE}，请手工加一行 DEPLOYMENT_ID=$label"
+  rm -f "$tmp"
+  log "已把 DEPLOYMENT_ID=$label 写入 $CONFIG_FILE"
+}
+
+# 确定这次操作的是哪一套部署。resolve_deployment deploy|destroy
+# 结果写进 DEPLOYMENT_ID 和 PREFIX；DEPLOY_NEW=1 表示新部署；CONTROL_FOUND=0 表示控制面已经不在（只剩区域资源）
+resolve_deployment() {
+  local mode="$1" wanted="$DEPLOYMENT_ID" found here count elsewhere recorded
+  WANTED_ID=$wanted
+  if [ -n "${GPU_HUNTER_DEPLOYMENT:-}" ]; then set_deployment "$GPU_HUNTER_DEPLOYMENT"; return 0; fi  # deploy.sh 已经定好
+  found=$(deployments) || die "读不到 IAM 角色，无法确认现有部署"
+  here=$(tables_here) || die "读不到 ${CONTROL_REGION} 的 DynamoDB 表，无法确认现有部署"
+  here=$({ awk -v r="$CONTROL_REGION" '$2 == r {print $1}' <<<"$found"; printf '%s\n' "$here"; } | grep . | sort -u || true)
+  if [ "$wanted" = auto ]; then
+    count=$(grep -c . <<<"$here" || true)
+    if [ "$count" = 1 ]; then
+      set_deployment "$here"; log "部署 ID: ${here}（本账号 ${CONTROL_REGION} 已有的部署）"
+    elif [ "$count" != 0 ]; then
+      die "本账号 ${CONTROL_REGION} 有多套部署: $(echo $here)。在配置文件里写 DEPLOYMENT_ID 指定一套"
+    elif [ "$mode" = destroy ]; then
+      log "错误: 本账号 ${CONTROL_REGION} 里没有部署。可能用错了配置文件，或 CONTROL_REGION 写错了。什么都没动。"
+      list_deployments "$found"; exit 1
+    else
+      DEPLOY_NEW=1
+      if [ "$APPLY" = 1 ]; then set_deployment "$(new_id)"; log "部署 ID: ${DEPLOYMENT_ID}（新部署）"
+      else set_deployment new000; log "这是一套新部署，部署 ID 在 --apply 时生成（下面用 new000 代替）"; fi
+    fi
+  elif grep -qx "$wanted" <<<"$here"; then
+    set_deployment "$wanted"; log "部署 ID: $wanted"
+  else
+    elsewhere=$(awk -v id="$wanted" '$1 == id {print $2; exit}' <<<"$found")
+    if [ "$elsewhere" = - ]; then   # 上次部署中途停下，角色上还没记控制面区域
+      set_deployment "$wanted"; log "部署 ID: ${wanted}（上次部署没做完）"
+    elif [ -n "$elsewhere" ]; then
+      log "错误: 部署 $wanted 的控制面区域是 ${elsewhere}，配置文件里 CONTROL_REGION 是 ${CONTROL_REGION}。可能用错了配置文件。什么都没动。"
+      list_deployments "$found"; exit 1
+    elif [ "$mode" = destroy ]; then
+      set_deployment "$wanted"; CONTROL_FOUND=0
+    elif [ "$wanted" = legacy ]; then
+      die "本账号 ${CONTROL_REGION} 里没有旧版本部署，把 DEPLOYMENT_ID 改回 auto"
+    else
+      DEPLOY_NEW=1; set_deployment "$wanted"; log "部署 ID: ${wanted}（新部署）"
+    fi
+  fi
+  [ "$mode" = deploy ] || return 0
+  recorded=$(awk -v id="$(deployment_label)" '$1 == id {print $3; exit}' <<<"$found")
+  if [ -n "$recorded" ] && [ "$recorded" != - ] && [ "$recorded" != "$VPC_CIDR" ] && has_vpcs; then
+    die "部署 $(deployment_label) 的 VPC_CIDR 是 ${recorded}，配置文件里是 ${VPC_CIDR}。可能用错了配置文件：要另建一套部署就换 DEPLOYMENT_ID，确实要换网段先用 destroy.sh --region 拆掉各区域"
+  fi
+  if [ "$wanted" = auto ] && [ "$APPLY" = 1 ]; then remember_deployment; fi
+}
+
 check_account() { # 凭证和配置的账号不一致时立即停止
   local who
   command -v jq >/dev/null || die "需要 jq"
@@ -302,6 +486,14 @@ first() { # 运行查询命令，把 None 变成空串
   case "$out" in None|null) echo "" ;; *) echo "$out" ;; esac
 }
 quiet_exists() { "$@" >/dev/null 2>&1; }
+exists() { # exists <查单个资源的命令...>：在返回 0，服务明确说没有返回 1；限流、没权限这类错误停下，不能当成没有
+  local message
+  if message=$("$@" 2>&1 >/dev/null); then return 0; fi
+  case "$message" in
+    *NotFound*|*NoSuchEntity*|*DoesNotExist*|*NoSuchBucket*|*"(404)"*|*"does not exist"*) return 1 ;;
+  esac
+  die "查询失败，不能确定资源在不在（$*）: $message"
+}
 allow_duplicate() { # 资源已存在类错误视为成功
   local out
   if out=$("$@" 2>&1); then return 0; fi
@@ -319,16 +511,16 @@ retry() { # IAM 角色刚建好时要等一会儿才能用
   done
   return 1
 }
-tag_list() { # tag_list [Name] → [{"Key","Value"}]：app 标签、可选的 Name、EXTRA_TAGS
-  jq -nc --arg app "$APP" --arg name "${1:-}" --argjson extra "$EXTRA_TAGS_JSON" \
-    '[{Key:"app",Value:$app}] + (if $name == "" then [] else [{Key:"Name",Value:$name}] end)
-     + [$extra | to_entries[] | {Key:.key, Value:.value}]'
+tag_list() { # tag_list [Name] → [{"Key","Value"}]：app、部署 ID、可选的 Name、EXTRA_TAGS
+  jq -nc --arg app "$APP" --arg key "$DEPLOY_TAG" --arg id "$DEPLOYMENT_ID" --arg name "${1:-}" --argjson extra "$EXTRA_TAGS_JSON" \
+    '[{Key:"app",Value:$app}] + (if $id == "" then [] else [{Key:$key,Value:$id}] end)
+     + (if $name == "" then [] else [{Key:"Name",Value:$name}] end) + [$extra | to_entries[] | {Key:.key, Value:.value}]'
 }
 tag_map() { tag_list | jq -c 'map({(.Key): .Value}) | add'; }
 tags_spec() { tag_list "$2" | jq -c --arg t "$1" '[{ResourceType:$t, Tags:.}]'; }
-private_subnets() { # 区域 VPC → 实例用的子网（JSON 数组），不含放 NAT 的公有子网
-  aws ec2 describe-subnets --region "$1" --filters "Name=vpc-id,Values=$2" --output json |
-    jq -c '[.Subnets[] | select(any(.Tags[]?; .Key == "gpu-hunter:tier" and .Value == "public") | not)]'
+private_subnets() { # 区域 VPC → 本部署实例用的子网（JSON 数组），不含放 NAT 的公有子网
+  aws ec2 describe-subnets --region "$1" --filters "Name=vpc-id,Values=$2" "${OURS[@]}" --query "Subnets$MINE" --output json |
+    jq -c '[.[] | select(any(.Tags[]?; .Key == "gpu-hunter:tier" and .Value == "public") | not)]'
 }
 
 # 普通 JSON 对象 → DynamoDB 属性值格式
@@ -387,18 +579,18 @@ for_each_region() { # 按区域并发执行函数，输出按区域顺序打印
 
 # 列出各区域的网络，给堡垒机配 peering 时用；同时存一份 TSV
 print_network() {
-  local r vpc cidrs rtb sg tmp out="$DEPLOY_DIR/out/network-$ACCOUNT_ID.tsv"
+  local r vpc cidrs rtb sg tmp out="$DEPLOY_DIR/out/network-$ACCOUNT_ID${DEPLOYMENT_ID:+-$DEPLOYMENT_ID}.tsv"
   mkdir -p "$DEPLOY_DIR/out"
   tmp=$(mktemp -d)
   for r in $TARGET_REGIONS; do
     (
-      vpc=$(first aws ec2 describe-vpcs --region "$r" --filters "Name=tag:app,Values=$APP" "Name=cidr,Values=$(region_net "$r").0/26" --query 'Vpcs[0].VpcId' --output text)
+      vpc=$(first aws ec2 describe-vpcs --region "$r" --filters "${OURS[@]}" "Name=cidr,Values=$(region_net "$r").0/26" --query "Vpcs$MINE.VpcId | [0]" --output text)
       [ -n "$vpc" ] || exit 0
       # 公有子网的网段不用配到堡垒机的路由里
       cidrs=$(aws ec2 describe-vpcs --region "$r" --vpc-ids "$vpc" --query "Vpcs[0].CidrBlockAssociationSet[?CidrBlockState.State=='associated'].CidrBlock" --output text |
         tr '\t' '\n' | grep -vxF "$(region_net "$r").128/28" | paste -sd, -)
-      rtb=$(first aws ec2 describe-route-tables --region "$r" --filters "Name=vpc-id,Values=$vpc" "Name=tag:Name,Values=gpu-hunter" --query 'RouteTables[0].RouteTableId' --output text)
-      sg=$(first aws ec2 describe-security-groups --region "$r" --filters "Name=vpc-id,Values=$vpc" "Name=group-name,Values=gpu-hunter-access" --query 'SecurityGroups[0].GroupId' --output text)
+      rtb=$(first aws ec2 describe-route-tables --region "$r" --filters "Name=vpc-id,Values=$vpc" "Name=tag:Name,Values=$PREFIX" --query 'RouteTables[0].RouteTableId' --output text)
+      sg=$(first aws ec2 describe-security-groups --region "$r" --filters "Name=vpc-id,Values=$vpc" "Name=group-name,Values=$PREFIX-access" --query 'SecurityGroups[0].GroupId' --output text)
       nat=$(first aws ec2 describe-nat-gateways --region "$r" --filter "Name=vpc-id,Values=$vpc" "Name=state,Values=available" --query 'NatGateways[0].NatGatewayAddresses[0].PublicIp' --output text)
       printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$r" "$vpc" "$cidrs" "$rtb" "$sg" "${nat:--}" >"$tmp/$r"
     ) &
@@ -427,6 +619,7 @@ package() { # package <src 子目录> → $BUILD_DIR/<名字>.zip（handler.py �
 put_lambda() { # put_lambda 区域 函数名 zip 角色ARN 环境变量JSON 超时 内存
   local region="$1" name="$2" zip="$3" role="$4" env="$5" timeout="$6" memory="$7"
   if quiet_exists aws lambda get-function --region "$region" --function-name "$name"; then
+    owned aws lambda get-function --region "$region" --function-name "$name" || not_ours "Lambda ${name}（${region}）"
     if [ "$APPLY" -ne 1 ]; then plan "更新 Lambda $name"; return 0; fi
     aws lambda update-function-code --region "$region" --function-name "$name" --zip-file "fileb://$zip" >/dev/null
     aws lambda wait function-updated-v2 --region "$region" --function-name "$name"

@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from botocore.exceptions import BotoCoreError, ClientError
 
 import awsx
+import deployment
 import store
 
 log = logging.getLogger(__name__)
@@ -199,7 +200,8 @@ class Run:
                 "ClientToken": f"gh-{self.iid}-{int(self.item['requested_ts'])}-{int(self.item.get('attempts') or 0)}",
                 "TagSpecifications": [{"ResourceType": "capacity-reservation", "Tags": [
                     *({"Key": k, "Value": str(v)} for k, v in (store.settings().get("extra_tags") or {}).items()),
-                    {"Key": "app", "Value": "gpu-hunter"}, {"Key": "Name", "Value": f"gpu-hunter-{self.iid}"},
+                    *[{"Key": k, "Value": v} for k, v in deployment.tags().items()],
+                    {"Key": "Name", "Value": f"{deployment.prefix()}-{self.iid}"},
                     {"Key": "gpu-hunter:instance", "Value": self.iid},
                     {"Key": "gpu-hunter:owner", "Value": str(self.item.get("requested_by") or "")[:128]}]}],
             }

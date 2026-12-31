@@ -8,6 +8,7 @@ import json
 import os
 import random
 import sys
+import threading
 import time
 from decimal import Decimal
 
@@ -267,7 +268,8 @@ class FakeEC2:
     # ---- 启动模板
     def describe_launch_templates(self, **kwargs):
         return {"LaunchTemplates": [{"LaunchTemplateId": i, "LaunchTemplateName": t["name"], "DefaultVersionNumber": t["default"],
-                                     "LatestVersionNumber": len(t["versions"]), "CreateTime": datetime.datetime(2026, 12, 28)}
+                                     "LatestVersionNumber": len(t["versions"]), "CreateTime": datetime.datetime(2026, 12, 28),
+                                     "Tags": [{"Key": "app", "Value": "gpu-hunter"}]}
                                     for i, t in self.templates.items()]}
 
     def describe_launch_template_versions(self, LaunchTemplateId, Versions=None, **kwargs):
@@ -293,7 +295,8 @@ class FakeEC2:
         self.templates[LaunchTemplateId]["default"] = int(DefaultVersion)
 
     def describe_security_groups(self, **kwargs):
-        return {"SecurityGroups": [{"GroupId": f"sg-{region_hash(self.region)}", "GroupName": "gpu-hunter-access"}]}
+        return {"SecurityGroups": [{"GroupId": f"sg-{region_hash(self.region)}", "GroupName": "gpu-hunter-access",
+                                    "Tags": [{"Key": "app", "Value": "gpu-hunter"}]}]}
 
     def describe_key_pairs(self):
         return {"KeyPairs": [{"KeyName": "gpu-hunter"}, {"KeyName": "team-a"}]}
@@ -348,6 +351,10 @@ class FakeSSM:
         return {"Parameter": {"Value": "ami-0fake0fake0fake00"}}
 
 
+_resources = threading.local()   # 跨用例复用
+_ddb_session, _ddb_lock = [], threading.Lock()
+
+
 class FakeAWS:
     """作为 awsx 的工厂。moto 的 mock_aws 必须已经启动。"""
 
@@ -356,7 +363,6 @@ class FakeAWS:
         self.started, self.failing = [], set()
         self.on_start = None
         FakeQuotas.values, FakeQuotas.requests = {}, []
-        self.ddb = boto3.resource("dynamodb", region_name="us-east-1")
 
     def region(self, name):
         if name not in self.ec2:
@@ -365,8 +371,13 @@ class FakeAWS:
         return self.ec2[name]
 
     def __call__(self, service, region, control):
-        if service == "dynamodb-resource":
-            return self.ddb
+        if service == "dynamodb-resource":   # 和真实实现一样每个线程一个：resource 的条件表达式生成器不是线程安全的
+            if not hasattr(_resources, "ddb"):   # 会话共用：每个线程新建会话要几百毫秒，模拟器会卡
+                with _ddb_lock:
+                    if not _ddb_session:
+                        _ddb_session.append(boto3.session.Session())
+                    _resources.ddb = _ddb_session[0].resource("dynamodb", region_name="us-east-1")
+            return _resources.ddb
         if service == "ec2":
             return self.region(region)
         if service == "pricing":

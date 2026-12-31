@@ -6,6 +6,10 @@ SRC="$(cd "$(dirname "$0")" && pwd)"
 ENV_FILE="$1"
 APP_DIR=/opt/gpu-hunter
 [ "$(id -u)" -eq 0 ] || { echo "需要 root" >&2; exit 1; }
+if [ -f /etc/gpu-hunter.env ]; then   # 一台实例只装一套部署的控制台
+  old=$(sed -n 's/^DEPLOYMENT_ID=//p' /etc/gpu-hunter.env); new=$(sed -n 's/^DEPLOYMENT_ID=//p' "$ENV_FILE")
+  [ "$old" = "$new" ] || { echo "这台实例上装的是另一套部署的控制台（DEPLOYMENT_ID=${old:-legacy}），换一台实例" >&2; exit 1; }
+fi
 command -v python3.11 >/dev/null || dnf -y -q install python3.11
 id gpu-hunter >/dev/null 2>&1 || useradd --system --home-dir "$APP_DIR" --shell /sbin/nologin gpu-hunter
 install -d -m 755 "$APP_DIR" "$APP_DIR/app"

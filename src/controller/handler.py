@@ -6,7 +6,7 @@
                   超额实例超时释放、配额快照、长时间运行提醒、每日汇总
   直接调用        {"action": "discover", "types": [...]}，05-seed.sh 用它初始化机型目录
 
-环境变量: CONTROL_ROLE_ARN（操作 EC2 和 Step Functions 的角色），TABLE_NAME，WEBHOOK_PARAM（可选）。
+环境变量: CONTROL_ROLE_ARN（操作 EC2 和 Step Functions 的角色），TABLE_NAME，DEPLOYMENT_ID，WEBHOOK_PARAM（可选）。
 """
 import json
 import logging
@@ -22,6 +22,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 import awsx
 import catalog as catalogs
+import deployment
 import fleet
 import idle
 import overflow
@@ -32,7 +33,7 @@ from configio import NOTIFY_EVENTS
 log = logging.getLogger()
 log.setLevel(logging.INFO)
 
-WEBHOOK_PARAM = os.environ.get("WEBHOOK_PARAM", "/gpu-hunter/webhook-url")
+WEBHOOK_PARAM = os.environ.get("WEBHOOK_PARAM") or f"/{deployment.prefix()}/webhook-url"
 # 这些是重试也好不了的发布错误：记下来给控制台看，不让它堵住变更流
 PERMANENT_SNS_ERRORS = {"NotFound", "NotFoundException", "AuthorizationError", "AuthorizationErrorException",
                         "InvalidParameter", "KMSAccessDenied", "KMSDisabled", "KMSNotFound"}

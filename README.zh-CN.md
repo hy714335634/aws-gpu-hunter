@@ -100,6 +100,7 @@ cp deploy/config.env.example deploy/config.env    # 填写 ACCOUNT_ID、CONSOLE_
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
 | `INSTANCE_TYPES` | `g7e.48xlarge g7.48xlarge` | 初始化时加入目录的机型；其他机型在控制台添加 |
+| `DEPLOYMENT_ID` | `auto` | 所有资源名带的短 ID；`auto` 自动生成并写回。同一账号再部署一套时填新值 |
 | `REGIONS` | `all` | 部署区域；`all` 为账号中已启用的全部支持区域 |
 | `CONTROL_REGION` | `us-east-1` | 状态表、控制器和通知主题所在区域 |
 | `VPC_CIDR` | `10.200.0.0/18` | 各区域 VPC 从这个 /18 中划分，不能与堡垒机 VPC 重叠 |
@@ -178,11 +179,12 @@ me-south-1；界面和脚本输出为中文；开 NAT 时每个区域只有一�
 
 ```bash
 ./deploy/destroy.sh            # 演练
-./deploy/destroy.sh --apply
+./deploy/destroy.sh --apply    # 输入部署 ID 确认
 ```
 
-有实例在运行时拒绝执行（加 `--terminate-instances` 除外），保留仍有 peering 的 VPC（其中的 NAT 网关、弹性 IP 和互联网网关照样删除），
-删除状态表前先备份。
+只删这套部署的资源，状态表删除前先备份。配置文件和现有部署对不上、有实例在运行（加 `--terminate-instances` 除外）、或平台
+VPC 里有别人的资源（加 `-f` 除外）时停下。保留仍有 peering 的 VPC（其中的 NAT 网关、弹性 IP 和互联网网关照样删除）。详见
+[部署指南](docs/deployment.zh-CN.md#拆除)。
 
 ## 开发和贡献
 

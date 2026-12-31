@@ -123,7 +123,7 @@ early with `./prepare-regions.sh request-quota --account <ACCOUNT_ID> --apply` o
 
 Then:
 
-1. Set up VPC peering and routes from your bastion VPC to the VPCs listed in `deploy/out/network-<ACCOUNT_ID>.tsv`.
+1. Set up VPC peering and routes from your bastion VPC to the VPCs listed in `deploy/out/network-<ACCOUNT_ID>-<ID>.tsv`.
    The scripts never create or delete peering connections.
 2. Start the console on your machine with `./deploy/run-local.sh` (your IAM role must be listed in
    `CONSOLE_OPERATOR_ARNS`, administrators included), or install it on an EC2 instance with
@@ -149,6 +149,7 @@ key of its own). Every other key is written out with its default and explained i
 | Key | Default | Meaning |
 |---|---|---|
 | `INSTANCE_TYPES` | `g7e.48xlarge g7.48xlarge` | Instance types pre-loaded into the catalog; add any other type in the console |
+| `DEPLOYMENT_ID` | `auto` | Short ID in every resource name; `auto` generates one and writes it back. Set another value for a second deployment in the same account |
 | `REGIONS` | `all` | Regions to deploy to; `all` is every supported Region enabled in the account |
 | `CONTROL_REGION` | `us-east-1` | Region of the DynamoDB table, controller and SNS topic |
 | `VPC_CIDR` | `10.200.0.0/18` | Address range the per-Region VPCs are cut from. Must not overlap your bastion VPC |
@@ -258,12 +259,13 @@ Known limitations:
 
 ```bash
 ./deploy/destroy.sh            # dry run
-./deploy/destroy.sh --apply
+./deploy/destroy.sh --apply    # type the deployment ID to confirm
 ```
 
-It refuses to run while instances are running (unless `--terminate-instances`), keeps VPCs that still have peering
-connections (NAT gateways, Elastic IPs and internet gateways are removed anyway), and backs up the state table before
-deleting it.
+It deletes only this deployment's resources and backs up the state table first. It stops if the config file does not match a
+deployment, while instances are running (unless `--terminate-instances`), or while someone else's resources sit in a
+platform VPC (unless `-f`). VPCs that still have peering connections are kept; NAT gateways, Elastic IPs and internet
+gateways are removed anyway. Details: [docs/deployment.md](docs/deployment.md#remove).
 
 ## Development
 

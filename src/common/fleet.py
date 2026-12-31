@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from botocore.exceptions import BotoCoreError, ClientError
 
 import awsx
+import deployment
 import store
 
 log = logging.getLogger(__name__)
@@ -37,10 +38,10 @@ def reconcile(now=None, only=None):
     def fetch(name):
         ec2 = awsx.client("ec2", name, control=True)
         try:
-            found, kwargs = [], {"Filters": [{"Name": "tag:app", "Values": ["gpu-hunter"]}]}
+            found, kwargs = [], {"Filters": deployment.filters()}
             while True:
                 resp = ec2.describe_instances(**kwargs)
-                found += [i for r in resp["Reservations"] for i in r["Instances"]]
+                found += [i for r in resp["Reservations"] for i in r["Instances"] if deployment.mine(i)]
                 if not resp.get("NextToken"):
                     break
                 kwargs["NextToken"] = resp["NextToken"]

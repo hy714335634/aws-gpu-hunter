@@ -8,7 +8,7 @@
 # 初始权重 = 0.5 × Spot placement score/10 + 0.3 × min(支持的可用区数, 4)/4。之后在控制台改。
 . "$(dirname "$0")/lib.sh"
 usage() { echo "用法: ./05-seed.sh [--config 文件] [--region 区域]... [--apply]"; }
-parse_args "$@"; load_config; check_account
+parse_args "$@"; load_config; check_account; resolve_deployment deploy
 
 R=$CONTROL_REGION
 A=$ACCOUNT_ID
@@ -29,18 +29,18 @@ put_fields() { # pk sk 始终覆盖的字段JSON 仅缺省时写入的字段JSON
 
 seed_region() {
   local r="$1" vpc sg subnets lt machine set_json keep_json
-  vpc=$(first aws ec2 describe-vpcs --region "$r" --filters "Name=tag:app,Values=$APP" "Name=cidr,Values=$(region_net "$r").0/26" --query 'Vpcs[0].VpcId' --output text)
+  vpc=$(first aws ec2 describe-vpcs --region "$r" --filters "${OURS[@]}" "Name=cidr,Values=$(region_net "$r").0/26" --query "Vpcs$MINE.VpcId | [0]" --output text)
   if [ -z "$vpc" ]; then log "  还没有网络，跳过"; return 0; fi
-  sg=$(first aws ec2 describe-security-groups --region "$r" --filters "Name=vpc-id,Values=$vpc" "Name=group-name,Values=gpu-hunter-access" --query 'SecurityGroups[0].GroupId' --output text)
+  sg=$(first aws ec2 describe-security-groups --region "$r" --filters "Name=vpc-id,Values=$vpc" "Name=group-name,Values=$PREFIX-access" --query 'SecurityGroups[0].GroupId' --output text)
   subnets=$(private_subnets "$r" "$vpc" | jq -c 'map({az_id:.AvailabilityZoneId, az_name:.AvailabilityZone, subnet_id:.SubnetId}) | sort_by(.az_id)')
-  lt=$(first aws ec2 describe-launch-templates --region "$r" --filters "Name=launch-template-name,Values=gpu-hunter" --query 'LaunchTemplates[0].LaunchTemplateId' --output text)
-  machine="arn:aws:states:$r:$A:stateMachine:gpu-hunter-loop"
-  quiet_exists aws stepfunctions describe-state-machine --region "$r" --state-machine-arn "$machine" || machine=""
+  lt=$(first aws ec2 describe-launch-templates --region "$r" --filters "Name=launch-template-name,Values=$PREFIX" --query 'LaunchTemplates[0].LaunchTemplateId' --output text)
+  machine="arn:aws:states:$r:$A:stateMachine:$PREFIX-loop"
+  exists aws stepfunctions describe-state-machine --region "$r" --state-machine-arn "$machine" || machine=""
   if [ "$APPLY" -ne 1 ]; then plan "写入区域配置（VPC ${vpc}，模板 ${lt:-无}，状态机 ${machine:-无}）"; return 0; fi
   set_json=$(jq -nc --arg r "$r" --arg vpc "$vpc" --arg sg "$sg" --arg sm "$machine" --argjson subnets "$subnets" --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     '{region:$r, gsi1pk:"REGION", gsi1sk:$r, vpc_id:$vpc, security_group_id:$sg, state_machine_arn:$sm, subnets:$subnets, updated_at:$now}')
-  keep_json=$(jq -nc --arg key "$KEY_NAME" --arg lt "$lt" \
-    '{enabled:true, weights:{}, launched:{}, tags:{}, key_name:$key} + (if $lt == "" then {} else {template:{id:$lt, name:"gpu-hunter", version:"$Default"}} end)')
+  keep_json=$(jq -nc --arg key "$KEY_NAME" --arg lt "$lt" --arg name "$PREFIX" \
+    '{enabled:true, weights:{}, launched:{}, tags:{}, key_name:$key} + (if $lt == "" then {} else {template:{id:$lt, name:$name, version:"$Default"}} end)')
   put_fields "REGION#$r" CONFIG "$set_json" "$keep_json"
   did "区域配置"
 }
@@ -50,14 +50,14 @@ log "1/3 区域资源"
 for_each_region seed_region
 
 log "2/3 全局设置"
-TOPIC_ARN="arn:aws:sns:$R:$A:gpu-hunter-notify"
+TOPIC_ARN="arn:aws:sns:$R:$A:$PREFIX-notify"
 if [ "$APPLY" -eq 1 ]; then
   current=$(aws dynamodb get-item --region $R --table-name $TABLE_NAME --key '{"pk":{"S":"SETTINGS"},"sk":{"S":"GLOBAL"}}' \
     --consistent-read --query Item --output json)
   merged=$(merge_console_defaults "$(printf '%s' "${current:-null}" | from_ddb)" "$(console_defaults_json)")
-  set_json=$(jq -nc --arg role "arn:aws:iam::$A:role/gpu-hunter-console-control" --arg a "$A" --argjson fams "$(families_json)" \
-    --argjson tags "$EXTRA_TAGS_JSON" --argjson topics "$(allowed_topics_json)" --argjson merged "$merged" \
-    '{control_role_arn:$role, account:$a, allowed_families:$fams, extra_tags:$tags, allowed_topics:$topics} + $merged')
+  set_json=$(jq -nc --arg role "arn:aws:iam::$A:role/$PREFIX-console-control" --arg a "$A" --arg id "$DEPLOYMENT_ID" \
+    --argjson fams "$(families_json)" --argjson tags "$EXTRA_TAGS_JSON" --argjson topics "$(allowed_topics_json)" --argjson merged "$merged" \
+    '{control_role_arn:$role, account:$a, deployment_id:$id, allowed_families:$fams, extra_tags:$tags, allowed_topics:$topics} + $merged')
   keep_json=$(jq -nc --arg topic "$TOPIC_ARN" '{notify:{topic_arn:$topic}}')
   put_fields SETTINGS GLOBAL "$set_json" "$keep_json"
   did "全局设置"
@@ -67,7 +67,7 @@ log "3/3 机型目录（规格、支持的可用区、价格、初始权重）"
 if [ "$APPLY" -eq 1 ]; then
   OUT=$(mktemp); trap 'rm -f "$OUT"' EXIT
   payload=$(printf '%s\n' $INSTANCE_TYPES | jq -R . | jq -sc '{action:"discover", types:.}')
-  err=$(aws lambda invoke --region $R --function-name gpu-hunter-controller --cli-binary-format raw-in-base64-out \
+  err=$(aws lambda invoke --region $R --function-name "$PREFIX-controller" --cli-binary-format raw-in-base64-out \
     --payload "$payload" --cli-read-timeout 310 --query FunctionError --output text "$OUT")
   [ "$err" = "None" ] || die "控制器查询机型失败: $(cat "$OUT")"
   jq -r '.types | to_entries[] | "  \(.key): " + (if .value.ok then "\(.value.regions) 个区域支持，\(.value.priced) 个查到价格，\(.value.vcpus) vCPU" else .value.error end)' "$OUT" >&2

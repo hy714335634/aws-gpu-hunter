@@ -22,7 +22,7 @@ while [ $# -gt 0 ]; do
     *) rest+=("$1"); shift ;;
   esac
 done
-parse_args ${rest[@]+"${rest[@]}"}; load_config; check_account
+parse_args ${rest[@]+"${rest[@]}"}; load_config; check_account; resolve_deployment deploy
 INSTANCE_ID="${INSTANCE_ID:-${CONSOLE_INSTANCE_ID:-}}"
 CREGION="${CREGION:-${CONSOLE_REGION:-$CONTROL_REGION}}"
 [ -n "$HOST" ] || [ -n "$INSTANCE_ID" ] || die "给 --instance-id（走 SSM）或 --host（走 SSH）"
@@ -30,20 +30,20 @@ CREGION="${CREGION:-${CONSOLE_REGION:-$CONTROL_REGION}}"
 R=$CONTROL_REGION
 A=$ACCOUNT_ID
 
-bind_profile() { # 给控制台实例挂 gpu-hunter-console 实例配置文件
+bind_profile() { # 给控制台实例挂本部署的实例配置文件
   local current
   current=$(first aws ec2 describe-iam-instance-profile-associations --region "$CREGION" \
     --filters "Name=instance-id,Values=$INSTANCE_ID" "Name=state,Values=associating,associated" \
     --query 'IamInstanceProfileAssociations[0].IamInstanceProfile.Arn' --output text)
   case "$current" in
-    */gpu-hunter-console) skip "实例 $INSTANCE_ID 已绑定 gpu-hunter-console" ;;
+    */"$PREFIX-console") skip "实例 $INSTANCE_ID 已绑定 $PREFIX-console" ;;
     "")
       if [ "$APPLY" -eq 1 ]; then
         retry aws ec2 associate-iam-instance-profile --region "$CREGION" --instance-id "$INSTANCE_ID" \
-          --iam-instance-profile Name=gpu-hunter-console >/dev/null
+          --iam-instance-profile Name="$PREFIX-console" >/dev/null
         did "绑定实例配置文件到 ${INSTANCE_ID}"
         sleep 10
-      else plan "给 ${INSTANCE_ID} 绑定实例配置文件 gpu-hunter-console"; fi ;;
+      else plan "给 ${INSTANCE_ID} 绑定实例配置文件 $PREFIX-console"; fi ;;
     # 实例已经有别的角色时不替换，避免影响上面的其他程序
     *) die "${INSTANCE_ID} 已绑定 ${current}。控制台要用本平台的实例角色，先解除原角色，或换一台实例" ;;
   esac
@@ -58,8 +58,9 @@ GPU_HUNTER_MODE=cloud
 TABLE_NAME=$TABLE_NAME
 TABLE_REGION=$CONTROL_REGION
 AWS_DEFAULT_REGION=$CONTROL_REGION
-CONTROL_ROLE_ARN=arn:aws:iam::$A:role/gpu-hunter-console-control
-TOKEN_PARAM=/gpu-hunter/api-token
+DEPLOYMENT_ID=$DEPLOYMENT_ID
+CONTROL_ROLE_ARN=arn:aws:iam::$A:role/$PREFIX-console-control
+TOKEN_PARAM=/$PREFIX/api-token
 GPU_HUNTER_BIND=${CONSOLE_BIND:-127.0.0.1}
 GPU_HUNTER_PORT=${CONSOLE_PORT:-8080}
 EOF
@@ -71,7 +72,7 @@ install_over_ssm() {
     plan "给控制台角色挂 AmazonSSMManagedInstanceCore，经 S3 把代码送到 ${INSTANCE_ID}，用 SSM 安装并启动（监听 ${CONSOLE_BIND:-127.0.0.1}:${CONSOLE_PORT:-8080}）"
     return 0
   fi
-  aws iam attach-role-policy --role-name gpu-hunter-console-role --policy-arn "$policy"
+  aws iam attach-role-policy --role-name "$PREFIX-console-role" --policy-arn "$policy"
   log "  等 SSM 代理上线"
   for i in $(seq 1 18); do
     ping=$(first aws ssm describe-instance-information --region "$CREGION" --filters "Key=InstanceIds,Values=$INSTANCE_ID" --query 'InstanceInformationList[0].PingStatus' --output text)
@@ -83,13 +84,16 @@ install_over_ssm() {
   aws ec2 reboot-instances --region $CREGION --instance-ids $INSTANCE_ID
 仍然看不到，检查它能否访问公网、是否装了 SSM 代理（Amazon Linux 2023 自带）"
 
-  bucket="gpu-hunter-artifacts-$A-$CREGION"
-  if ! quiet_exists aws s3api head-bucket --bucket "$bucket" --region "$CREGION"; then
+  bucket="$PREFIX-artifacts-$A-$CREGION"
+  if quiet_exists aws s3api head-bucket --bucket "$bucket" --region "$CREGION"; then
+    owned aws s3api get-bucket-tagging --bucket "$bucket" --region "$CREGION" || not_ours "S3 桶 $bucket"
+  else
     if [ "$CREGION" = "us-east-1" ]; then aws s3api create-bucket --bucket "$bucket" --region "$CREGION" >/dev/null
     else aws s3api create-bucket --bucket "$bucket" --region "$CREGION" --create-bucket-configuration "LocationConstraint=$CREGION" >/dev/null; fi
+    # 先打标签：后面任何一步失败，重跑和拆除都认得这个桶
+    aws s3api put-bucket-tagging --bucket "$bucket" --region "$CREGION" --tagging "$(tag_list | jq -c '{TagSet:.}')"
     aws s3api put-public-access-block --bucket "$bucket" --region "$CREGION" \
       --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
-    aws s3api put-bucket-tagging --bucket "$bucket" --region "$CREGION" --tagging "$(tag_list | jq -c '{TagSet:.}')"
     did "存放安装包的桶 $bucket"
   fi
   aws s3api put-bucket-policy --bucket "$bucket" --region "$CREGION" --policy "$(jq -nc --arg b "arn:aws:s3:::$bucket" \
@@ -146,4 +150,4 @@ else
   log "访问方式: http://<这台实例的私网 IP>:$PORT/（安全组只放行内网来源）"
 fi
 log "访问令牌:"
-log "  aws ssm get-parameter --region $R --name /gpu-hunter/api-token --with-decryption --query Parameter.Value --output text"
+log "  aws ssm get-parameter --region $R --name /$PREFIX/api-token --with-decryption --query Parameter.Value --output text"

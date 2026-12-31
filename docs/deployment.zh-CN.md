@@ -11,6 +11,10 @@
 | 控制面区域 | DynamoDB 表、控制器 Lambda、EventBridge Scheduler 规则、SNS 主题、控制台访问令牌 |
 | 控制台 | 一个 Python 进程，运行在本机或账号内的 EC2 上。关闭后不影响申请和通知 |
 
+每套部署有一个部署 ID。表、函数、状态机、IAM 角色、SNS 主题、S3 桶等资源名都是 `gpu-hunter-<ID>-…`，EC2 资源另打标签
+`gpu-hunter:deployment=<ID>`。各套部署只处理自己的资源，同一账号可以并存多套。旧版本部署没有 ID（资源名 `gpu-hunter-…`），
+更新和拆除时自动识别。
+
 ## 前提条件
 
 - AWS CLI v2、`jq` 和 bash（AWS CloudShell 已具备；macOS 自带的 bash 3.2 可用）。
@@ -29,6 +33,10 @@ cp deploy/config.env.example deploy/config.env
 控制台分组。不填 `PUBLIC_KEY` 时使用 `~/.ssh/id_ed25519.pub` 或 `id_rsa.pub`，已导入的密钥对保持不变；CloudShell 中没有公钥，
 需要填写 `PUBLIC_KEY`。值不合法时脚本在做任何变更前退出。`VPC_CIDR` 和 `CONTROL_REGION` 请在首次部署前确定，之后修改需要先拆除。
 `VPC_CIDR` 不能在 10.0.0.0/16 或 172.31.0.0/16 内，AWS 不允许从这两段给 VPC 追加网段。
+
+`DEPLOYMENT_ID=auto`（默认）：账号的控制面区域里已有一套部署时沿用它，没有则首次部署时生成 6 位 ID 并写回配置文件。
+要在同一账号再部署一套，填一个新值（4 到 8 位小写字母和数字，至少一个数字），并给它不重叠的 `VPC_CIDR`。请保留配置文件：
+更新、拆除和本机控制台都靠它认部署。
 
 CloudShell 无法访问 GitHub 时，在本机执行 `./deploy/bundle.sh`，再通过 **Actions → Upload file** 上传 `gpu-hunter.tar.gz`。
 
@@ -59,7 +67,7 @@ CloudShell 无法访问 GitHub 时，在本机执行 `./deploy/bundle.sh`，再�
 第 n 个区域使用 `VPC_CIDR` 中第 n 个 /24 的第一个 /26（超过 4 个可用区时追加第二个 /26）。每个可用区都建一个 /28 私有子网，
 可容纳 11 台实例。启动模板不指定子网：每次启动实例时，实例申请函数在提供该机型的可用区子网中依次尝试。
 
-`deploy/out/network-<账号>.tsv` 列出各区域的 VPC ID、网段、路由表、安全组和 NAT 公网 IP。对每个需要访问的区域：
+`deploy/out/network-<账号>-<ID>.tsv` 列出各区域的 VPC ID、网段、路由表、安全组和 NAT 公网 IP。对每个需要访问的区域：
 
 1. 在堡垒机 VPC 与该区域 VPC 之间创建 peering 并接受。
 2. 两端路由表各添加一条到对端网段的路由。
@@ -83,16 +91,18 @@ CloudShell 无法访问 GitHub 时，在本机执行 `./deploy/bundle.sh`，再�
 
 ## IAM 角色
 
+角色名前面都有部署前缀（表中写作 `…-`，即 `gpu-hunter-<ID>-`）。权限只覆盖本部署的表、函数和打了本部署标签的资源。
+
 | 角色 | 使用者 | 权限 |
 |---|---|---|
-| `gpu-hunter-worker-role` | 实例申请 Lambda | 在本平台的私有子网、安全组和启动模板上开放行机型的实例，镜像限 Amazon 的或本账号打了 `app=gpu-hunter` 标签的；不能带公网 IP，不能用 IMDSv1；不能改全局设置、机型目录和操作记录 |
-| `gpu-hunter-controller-role` | 控制器 Lambda | 状态表及其变更流、扮演 `gpu-hunter-control`、发布到放行的主题、读群机器人地址 |
-| `gpu-hunter-control` | 控制器的 EC2 操作 | 查询、建立、绑定和取消容量预留、读探针输出、启动区域轮询、终止本平台实例（未确认的超额实例） |
-| `gpu-hunter-console-role` | EC2 上的控制台（实例角色） | 状态表、扮演 `gpu-hunter-console-control`、列出主题、读控制台令牌 |
-| `gpu-hunter-operator-role` | `CONSOLE_OPERATOR_ARNS` 中在本机运行控制台的人 | 同上，但不能读令牌 |
-| `gpu-hunter-console-control` | 控制台的 EC2 操作 | 查询、启动模板版本、释放本平台实例、EC2 vCPU 配额申请 |
-| `gpu-hunter-sfn-role` | Step Functions | 调用实例申请函数、接续下一次执行 |
-| `gpu-hunter-scheduler-role` | EventBridge Scheduler | 调用控制器 |
+| `…-worker-role` | 实例申请 Lambda | 在本平台的私有子网、安全组和启动模板上开放行机型的实例，镜像限 Amazon 的或本账号打了 `app=gpu-hunter` 标签的；不能带公网 IP，不能用 IMDSv1；不能改全局设置、机型目录和操作记录 |
+| `…-controller-role` | 控制器 Lambda | 状态表及其变更流、扮演 `…-control`、发布到放行的主题、读群机器人地址 |
+| `…-control` | 控制器的 EC2 操作 | 查询、建立、绑定和取消容量预留、读探针输出、启动区域轮询、终止本平台实例（未确认的超额实例） |
+| `…-console-role` | EC2 上的控制台（实例角色） | 状态表、扮演 `…-console-control`、列出主题、读控制台令牌 |
+| `…-operator-role` | `CONSOLE_OPERATOR_ARNS` 中在本机运行控制台的人 | 同上，但不能读令牌 |
+| `…-console-control` | 控制台的 EC2 操作 | 查询、启动模板版本、释放本平台实例、EC2 vCPU 配额申请 |
+| `…-sfn-role` | Step Functions | 调用实例申请函数、接续下一次执行 |
+| `…-scheduler-role` | EventBridge Scheduler | 调用控制器 |
 
 操作记录只能追加，不能修改或删除。`PERMISSIONS_BOUNDARY` 会设为以上所有角色的权限边界，边界需包含表中权限，否则平台无法工作。设置 `EBS_KMS_KEY_ALIAS` 后，
 实例申请角色另有该别名密钥的使用权限。
@@ -109,8 +119,8 @@ CloudShell 无法访问 GitHub 时，在本机执行 `./deploy/bundle.sh`，再�
 ## 控制台
 
 **本机：** 部署前把您的 IAM 角色或用户 ARN 写进 `CONSOLE_OPERATOR_ARNS`（管理员也一样），再执行
-`./deploy/run-local.sh --profile <profile>`，打开输出的地址。控制台用您的凭证扮演 `gpu-hunter-operator-role`，之后全部操作都用
-该角色。控制面区域和账号从 `deploy/config.env` 读取。之后修改 `CONSOLE_OPERATOR_ARNS` 要执行 `./deploy/01-iam.sh --apply`。
+`./deploy/run-local.sh --profile <profile>`，打开输出的地址。控制台用您的凭证扮演 `gpu-hunter-<ID>-operator-role`，之后全部操作都用
+该角色。部署 ID、控制面区域和账号从 `deploy/config.env` 读取（`--config` 可指定别的文件）。之后修改 `CONSOLE_OPERATOR_ARNS` 要执行 `./deploy/01-iam.sh --apply`。
 
 **EC2**（在 CloudShell 中经 SSM 安装，无需 SSH）：账号内一台能访问 AWS 公共端点的 Amazon Linux 2023 实例（本平台创建的 VPC 不行）。
 
@@ -126,7 +136,7 @@ CloudShell 无法访问 GitHub 时，在本机执行 `./deploy/bundle.sh`，再�
 `NOTIFY_TOPIC_ARNS` 中列出的主题。群机器人地址：
 
 ```bash
-aws ssm put-parameter --region <控制面区域> --name /gpu-hunter/webhook-url --type SecureString --value '<机器人地址>'
+aws ssm put-parameter --region <控制面区域> --name /gpu-hunter-<ID>/webhook-url --type SecureString --value '<机器人地址>'
 ```
 
 ## 使用说明
@@ -143,6 +153,9 @@ aws ssm put-parameter --region <控制面区域> --name /gpu-hunter/webhook-url 
 拉取最新代码后再次执行 `./deploy/deploy.sh --apply`（本机控制台需重启）。启动模板只在首次部署时创建，之后在控制台维护版本。
 `IDLE_MINUTES` 等控制台默认值和堡垒机地址在首次部署时写入；之后只有 `config.env` 中的值改变时，重新部署才覆盖控制台里的设置。
 
+从没有部署 ID 的版本升级：直接重新执行部署，脚本识别出旧版本部署，资源名不变。同一控制面区域另有带 ID 的部署时，
+设 `DEPLOYMENT_ID=legacy` 指定旧版本这套。
+
 从每 30 秒请求一次的版本升级：有需求时实例申请函数持续运行（超时改为 15 分钟）；`POLL_INTERVAL_SECONDS` 默认改为 1，
 控制台里仍是旧默认值 30 的间隔会改为 1；控制器角色增加终止未确认超额实例的权限。
 
@@ -157,18 +170,31 @@ aws ssm put-parameter --region <控制面区域> --name /gpu-hunter/webhook-url 
 ## 拆除
 
 ```bash
-./deploy/destroy.sh                 # 演练
-./deploy/destroy.sh --apply
+./deploy/destroy.sh                 # 演练：列出要删什么
+./deploy/destroy.sh --apply         # 输入部署 ID 确认后执行
 ```
 
-有平台实例运行时拒绝执行（`--terminate-instances` 需输入数量确认）。只删除本平台创建的资源；VPC 上仍有 peering 的区域保留网络（除非指定
-`--delete-peering`）；NAT 网关、弹性 IP、公有子网和互联网网关在任何情况下都删除。状态表删除前备份到 `deploy/out/`，
-`--keep-data` 可保留。`--region` 只拆除指定区域。
+用部署时的配置文件（带过 `--config` 的，这里也要带上）。
+
+- 只删这套部署的资源，删之前核对标签：各区域的 VPC 及其中的网络资源、密钥对、启动模板、Lambda、状态机、日志组、容量预留，
+  控制面区域的 DynamoDB 表、控制器、定时任务、SNS 主题、访问令牌、安装包桶和 IAM 角色。状态表删除前备份到 `deploy/out/`，
+  `--keep-data` 可保留。
+- 配置文件和现有部署对不上时停下，什么都不删：账号不对、控制面区域里没有这套部署、`DEPLOYMENT_ID` 属于别的控制面区域，
+  或现有 VPC 的网段和 `VPC_CIDR` 不一致。报错里列出账号现有的部署。
+- 有平台实例运行时拒绝执行；`--terminate-instances` 一起终止（输入台数确认）。
+- 平台 VPC 里有别人放进去的资源（实例、网卡、端点、负载均衡、网关、子网、安全组、路由表等）时，列出清单后停下，什么都不删。
+  确认可以删再加 `-f`，这些资源和 peering 一起删。其他 AWS 服务（如 RDS、ElastiCache）的网卡 `-f` 也不删，先在对应服务里
+  删掉所属资源。`-f` 只卸下外来的互联网网关和 VPN 网关（不删网关），外来 NAT 的弹性 IP 和 EFS 文件系统保留。
+- VPC 上有 peering 时默认保留那个区域的网络（`--delete-peering` 一起删）；NAT 网关、弹性 IP、公有子网和互联网网关照删。
+- 启动模板被改成数据卷不随实例删除时，留下的卷只列出来，不删。
+- `--region`（可重复）只拆指定区域，控制面保留。
 
 ## 常见问题
 
 | 现象 | 处理 |
 |---|---|
+| 拆除报“没有部署”或“VPC_CIDR 对不上” | 检查 `--config` 指向的是不是部署时用的文件；报错里列出账号现有的部署 |
+| 拆除报平台 VPC 里有别人的资源 | 按清单处理，或确认可以删后加 `-f` |
 | `VpcLimitExceeded` | 删除不用的 VPC 或申请提高配额后重新执行 |
 | 申请实例时 `VcpuLimitExceeded` | 申请 G/VT 配额 |
 | 默认 EBS 加密使用客户管理密钥 | 把该密钥的别名填进 `EBS_KMS_KEY_ALIAS` 后重新部署 |

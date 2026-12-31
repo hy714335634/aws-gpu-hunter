@@ -5,6 +5,9 @@
 usage() { echo "用法: ./deploy.sh [--apply] [--region 区域]... [--config 文件]"; }
 ARGS=("$@")
 parse_args "$@"; load_config; check_files; check_account
+resolve_deployment deploy
+# 各步骤沿用这里定下的部署 ID（演练时新部署用占位 ID）
+GPU_HUNTER_DEPLOYMENT=$(deployment_label); export GPU_HUNTER_DEPLOYMENT
 command -v zip >/dev/null || die "需要 zip"
 command -v openssl >/dev/null || die "需要 openssl"
 # 个别区域失败（例如 VPC 配额满了）不挡住其他区域
@@ -33,7 +36,8 @@ if [ "$APPLY" -ne 1 ]; then
   exit 0
 fi
 if [ -s "$FAILED_FILE" ]; then log "其余区域部署完成。接下来："; else log "部署完成。接下来："; fi
-log "  1. 配堡垒机到各区域 VPC 的 peering 和双向路由（网络表见 deploy/out/network-$ACCOUNT_ID.tsv）"
+log "  部署 ID: $(deployment_label)（配置文件里的 DEPLOYMENT_ID；拆除和本机控制台都用它）"
+log "  1. 配堡垒机到各区域 VPC 的 peering 和双向路由（网络表见 deploy/out/network-$ACCOUNT_ID${DEPLOYMENT_ID:+-$DEPLOYMENT_ID}.tsv）"
 [ -n "$(bastion_cidrs)" ] || log "  2. 在 config.env 填 BASTION_CIDR，重跑 ./deploy.sh --apply 放行 SSH"
 [ "$NAT_GATEWAY" != yes ] || log "  · NAT 的出口 IP 在网络表的 nat_public_ip 列；NAT 网关按小时计费"
 [ -n "${CONSOLE_OPERATOR_ARNS:-}" ] || log "  · 本机运行控制台前，把您的 IAM 角色写进 CONSOLE_OPERATOR_ARNS 后重跑 ./01-iam.sh --apply"

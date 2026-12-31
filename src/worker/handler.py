@@ -22,6 +22,7 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 import awsx
+import deployment
 import store
 
 log = logging.getLogger()
@@ -338,7 +339,8 @@ class Tick:
         tags = dict(self.settings.get("extra_tags") or {})   # 部署时的 EXTRA_TAGS，区域和任务的标签可以覆盖
         tags.update(self.config.get("tags") or {})
         tags.update(request.get("tags") or {})
-        tags.update({"app": "gpu-hunter", "Name": f"gpu-hunter-{rid}", "gpu-hunter:request": rid,
+        tags.update(deployment.tags())
+        tags.update({"Name": f"{deployment.prefix()}-{rid}", "gpu-hunter:request": rid,
                      "gpu-hunter:claim": token, "gpu-hunter:owner": request.get("owner", "")})
         tag_list = [{"Key": k, "Value": str(v)} for k, v in tags.items()]
         params = {"LaunchTemplate": {"LaunchTemplateId": template["id"],

@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # 第 4 步：每个区域的密钥对、默认启动模板、实例申请函数和状态机。代码有改动时重新运行即可更新。
-# 启动模板名叫 gpu-hunter，不写机型（发起请求时指定），也不写子网：启动时由实例申请函数在本区域各可用区的私有子网里
+# 启动模板名和部署同名（gpu-hunter-<ID>），不写机型（发起请求时指定），也不写子网：启动时由实例申请函数在本区域各可用区的私有子网里
 # 依次尝试（EC2 启动模板只能写一个子网，写了反而只能开在一个可用区）。启动时安装 GPU 闲置探针，容量预留偏好设为 none，
 # 这样运行中的实例以后能单独绑定预留。模板已经存在时不改，之后在控制台“启动模板”页维护版本。
 . "$(dirname "$0")/lib.sh"
 usage() { echo "用法: ./04-compute.sh [--config 文件] [--region 区域]... [--apply]（先执行 03-network.sh）"; }
-parse_args "$@"; load_config; check_account
+parse_args "$@"; load_config; check_account; resolve_deployment deploy
 
 R=$CONTROL_REGION
 A=$ACCOUNT_ID
 TABLE_ARN="arn:aws:dynamodb:$R:$A:table/$TABLE_NAME"
-WORKER_ENV=$(jq -nc --arg t "$TABLE_ARN" --arg region "$R" '{Variables:{TABLE_ARN:$t,TABLE_REGION:$region}}')
+WORKER_ENV=$(jq -nc --arg t "$TABLE_ARN" --arg region "$R" --arg id "$DEPLOYMENT_ID" '{Variables:{TABLE_ARN:$t,TABLE_REGION:$region,DEPLOYMENT_ID:$id}}')
 package worker
 KEY_FILE="$BUILD_DIR/key.pub"
 WANTED_KEY=""
@@ -58,15 +58,17 @@ template_data() { # 安全组 根设备名 预留偏好
 }
 
 key_pair() { # 区域。公钥变了就换掉（只换本平台建的）
-  local r="$1" current owner
+  local r="$1" current owner ours=""
   current=$(aws ec2 describe-key-pairs --region "$r" --key-names "$KEY_NAME" --include-public-key \
     --query 'KeyPairs[0].[PublicKey, Tags[?Key==`app`].Value | [0]]' --output text 2>/dev/null || true)
   if [ -n "$current" ]; then
     owner=$(echo "$current" | awk -F'\t' '{print $NF}' | tail -1)
     # 没指定公钥时沿用本平台已导入的密钥对，换一台机器部署不会把它换掉
-    if [ "$owner" = "$APP" ] && { [ -n "$PUBLIC_KEY_AUTO" ] || [ -z "$WANTED_KEY" ]; }; then skip "密钥对 ${KEY_NAME}（沿用已导入的公钥）"; return 0; fi
+    if owned aws ec2 describe-key-pairs --region "$r" --key-names "$KEY_NAME" --query 'KeyPairs[0]'; then ours=1; fi
+    [ "$owner" != "$APP" ] || [ -n "$ours" ] || die "$r 的密钥对 ${KEY_NAME} 属于另一套部署，换一个 KEY_NAME（默认 auto 即可）"
+    if [ -n "$ours" ] && { [ -n "$PUBLIC_KEY_AUTO" ] || [ -z "$WANTED_KEY" ]; }; then skip "密钥对 ${KEY_NAME}（沿用已导入的公钥）"; return 0; fi
     if [ "$(echo "$current" | awk '{print $1" "$2; exit}')" = "$WANTED_KEY" ]; then skip "密钥对 $KEY_NAME"; return 0; fi
-    [ "$owner" = "$APP" ] || die "$r 已经有同名密钥对 ${KEY_NAME}（不是本平台建的，公钥也不同），换一个 KEY_NAME"
+    [ -n "$ours" ] || die "$r 已经有同名密钥对 ${KEY_NAME}（不是本平台建的，公钥也不同），换一个 KEY_NAME"
     if [ "$APPLY" -ne 1 ]; then plan "换掉密钥对 $KEY_NAME 的公钥"; return 0; fi
     aws ec2 delete-key-pair --region "$r" --key-name "$KEY_NAME" >/dev/null
   elif [ -z "$WANTED_KEY" ]; then
@@ -78,8 +80,8 @@ key_pair() { # 区域。公钥变了就换掉（只换本平台建的）
 }
 
 compute_region() {
-  local r="$1" sg name="gpu-hunter" def machine ami root min_gb
-  sg=$(first aws ec2 describe-security-groups --region "$r" --filters "Name=tag:app,Values=$APP" "Name=group-name,Values=gpu-hunter-access" --query 'SecurityGroups[0].GroupId' --output text)
+  local r="$1" sg name="$PREFIX" def machine ami root min_gb
+  sg=$(first aws ec2 describe-security-groups --region "$r" --filters "${OURS[@]}" "Name=group-name,Values=$PREFIX-access" --query "SecurityGroups$MINE.GroupId | [0]" --output text)
   if [ -z "$sg" ]; then
     if [ "$APPLY" -eq 1 ]; then die "$r 没有安全组，先运行 03-network.sh"; fi
     plan "网络完成后：导入密钥对、建启动模板、部署 Lambda 和状态机"; return 0
@@ -91,6 +93,7 @@ compute_region() {
   fi
 
   if quiet_exists aws ec2 describe-launch-templates --region "$r" --launch-template-names "$name"; then
+    owned aws ec2 describe-launch-templates --region "$r" --launch-template-names "$name" --query 'LaunchTemplates[0]' || not_ours "启动模板 ${name}（${r}）"
     skip "启动模板 ${name}（不修改；根盘、启动脚本、实例角色在控制台的启动模板页改）"
   else
     # 根卷要挂在镜像自己的根设备名上（Ubuntu 是 /dev/sda1，Amazon Linux 是 /dev/xvda），写错会多出一块盘
@@ -107,21 +110,22 @@ EOF
     else plan "创建启动模板 ${name}（根盘 ${ROOT_VOLUME_GB}GB ${ROOT_VOLUME_TYPE}${EBS_KMS_KEY_ALIAS:+，密钥 $EBS_KMS_KEY_ALIAS}${PROFILE_NAME:+，实例角色 $PROFILE_NAME}${USER_DATA_FILE:+，启动脚本 $USER_DATA_FILE}）"; fi
   fi
 
-  put_lambda "$r" gpu-hunter-worker "$BUILD_DIR/worker.zip" "arn:aws:iam::$A:role/gpu-hunter-worker-role" "$WORKER_ENV" 900 256
-  log_retention "$r" gpu-hunter-worker
+  put_lambda "$r" "$PREFIX-worker" "$BUILD_DIR/worker.zip" "arn:aws:iam::$A:role/$PREFIX-worker-role" "$WORKER_ENV" 900 256
+  log_retention "$r" "$PREFIX-worker"
 
-  def=$(sed "s|__WORKER_ARN__|arn:aws:lambda:$r:$A:function:gpu-hunter-worker|" "$DEPLOY_DIR/statemachine.json")
-  machine="arn:aws:states:$r:$A:stateMachine:gpu-hunter-loop"
+  def=$(sed "s|__WORKER_ARN__|arn:aws:lambda:$r:$A:function:$PREFIX-worker|" "$DEPLOY_DIR/statemachine.json")
+  machine="arn:aws:states:$r:$A:stateMachine:$PREFIX-loop"
   if quiet_exists aws stepfunctions describe-state-machine --region "$r" --state-machine-arn "$machine"; then
-    if [ "$APPLY" -ne 1 ]; then plan "更新状态机 gpu-hunter-loop"; return 0; fi
+    owned aws stepfunctions list-tags-for-resource --region "$r" --resource-arn "$machine" || not_ours "状态机 $PREFIX-loop（${r}）"
+    if [ "$APPLY" -ne 1 ]; then plan "更新状态机 $PREFIX-loop"; return 0; fi
     aws stepfunctions update-state-machine --region "$r" --state-machine-arn "$machine" --definition "$def" \
-      --role-arn "arn:aws:iam::$A:role/gpu-hunter-sfn-role" >/dev/null
+      --role-arn "arn:aws:iam::$A:role/$PREFIX-sfn-role" >/dev/null
     did "更新状态机"
   elif [ "$APPLY" -eq 1 ]; then
-    retry aws stepfunctions create-state-machine --region "$r" --name gpu-hunter-loop --definition "$def" \
-      --role-arn "arn:aws:iam::$A:role/gpu-hunter-sfn-role" --type STANDARD --tags "$(tag_list | jq -c 'map({key:.Key, value:.Value})')" >/dev/null
-    did "状态机 gpu-hunter-loop"
-  else plan "创建状态机 gpu-hunter-loop"; fi
+    retry aws stepfunctions create-state-machine --region "$r" --name "$PREFIX-loop" --definition "$def" \
+      --role-arn "arn:aws:iam::$A:role/$PREFIX-sfn-role" --type STANDARD --tags "$(tag_list | jq -c 'map({key:.Key, value:.Value})')" >/dev/null
+    did "状态机 $PREFIX-loop"
+  else plan "创建状态机 $PREFIX-loop"; fi
 }
 
 resolve_regions

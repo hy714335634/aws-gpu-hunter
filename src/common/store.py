@@ -18,21 +18,24 @@ pk / sk                                   gsi1pk / gsi1sk（列表用）
 import os
 import secrets
 import time
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
 import awsx
+import deployment
 
 EVENT_TTL = 30 * 24 * 3600
 AUDIT_TTL = 180 * 24 * 3600
 OPEN_STATUS = ("running", "paused")
+_pair = ThreadPoolExecutor(max_workers=4, thread_name_prefix="list")
 
 
 def table_name():
     # 其他区域的 Lambda 用表的完整 ARN 访问控制面区域的表
-    return os.environ.get("TABLE_ARN") or os.environ.get("TABLE_NAME") or "gpu-hunter"
+    return os.environ.get("TABLE_ARN") or os.environ.get("TABLE_NAME") or deployment.prefix()
 
 
 def _table():
@@ -241,7 +244,8 @@ def active_requests():
 
 
 def list_requests(limit=200):
-    items = query_index("ACTIVE") + query_index("REQ", newest_first=True, limit=limit)
+    done = _pair.submit(query_index, "REQ", newest_first=True, limit=limit)
+    items = query_index("ACTIVE") + done.result()
     return sorted(items, key=lambda i: i["gsi1sk"], reverse=True)
 
 

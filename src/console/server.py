@@ -3,7 +3,7 @@
 关掉它不影响申请和通知，那部分在 AWS 里运行。
 
 本机模式（默认）：启动时打印带一次性密钥的地址；页面里可以选 AWS profile。
-云上模式（GPU_HUNTER_MODE=cloud）：用实例角色，访问令牌取自 SSM /gpu-hunter/api-token。
+云上模式（GPU_HUNTER_MODE=cloud）：用实例角色，访问令牌取自 SSM /gpu-hunter-<部署 ID>/api-token。
 """
 import argparse
 import hmac
@@ -25,6 +25,7 @@ for extra in (HERE, os.path.join(HERE, "..", "common")):  # 仓库里运行时�
 
 import api  # noqa: E402
 import awsx  # noqa: E402
+import deployment  # noqa: E402
 
 MAX_BODY = 256 * 1024
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -189,7 +190,7 @@ def main():
     api.set_mode("cloud" if cloud else "local")
     hosts = None
     if cloud:
-        token = Token(parameter=os.environ.get("TOKEN_PARAM", "/gpu-hunter/api-token"))
+        token = Token(parameter=os.environ.get("TOKEN_PARAM") or f"/{deployment.prefix()}/api-token")
         view = api.connect(None, os.environ.get("CONTROL_ROLE_ARN") or None)
         token.get()  # 读不到就启动失败，不等到第一次访问
         link = f"http://{args.bind}:{args.port}/"

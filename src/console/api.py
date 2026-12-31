@@ -17,6 +17,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 import awsx
 import catalog as catalogs
 import configio
+import deployment
 import fleet
 import idle
 import overflow
@@ -30,7 +31,10 @@ PRIORITIES = (1, 2, 3)
 LAUNCHABLE = ("g*.*", "p*.*", "trn*.*", "inf*.*", "dl*.*")   # IAM 默认放行的机型，写法同 StringLike，和 deploy/lib.sh 一致
 INSTANCE_ID = re.compile(r"^i-[0-9a-f]{8,17}$")
 _session = {"connected": False, "identity": None, "checks": [], "mode": "local"}
-_cache, _cache_lock = {}, threading.Lock()
+_cache, _cache_lock, _gates = {}, threading.Lock(), {}
+_generation = 0
+READERS = 12
+_readers = ThreadPoolExecutor(max_workers=READERS, thread_name_prefix="read")
 
 
 class Bad(Exception):
@@ -71,11 +75,12 @@ def connect(profile=None, role=None):
 
     def operator_role():
         nonlocal base
-        if ":assumed-role/gpu-hunter-operator-role/" in identity["arn"]:
+        operator = f"{deployment.prefix()}-operator-role"
+        if f":assumed-role/{operator}/" in identity["arn"]:
             awsx.configure(profile=profile, role=role)
             return "当前凭证就是操作员角色"
         account = os.environ.get("GPU_HUNTER_ACCOUNT") or identity["account"]
-        base = f"arn:aws:iam::{account}:role/gpu-hunter-operator-role"
+        base = f"arn:aws:iam::{account}:role/{operator}"
         awsx.configure(profile=profile, role=role, base=base)
         try:
             awsx.client("sts", awsx.TABLE_REGION).get_caller_identity()
@@ -132,6 +137,8 @@ def connect(profile=None, role=None):
         check("区域部署", deployed)
     invalidate()
     _session.update(connected=connected, identity=identity, checks=checks)
+    if connected:
+        warm_up()
     return session_view()
 
 
@@ -145,19 +152,44 @@ def session_view():
 
 # ---------------------------------------------------------------- 缓存（多人轮询时少读表）
 def cached(name, load, ttl=3):
+    """ttl 秒内复用。同一份数据同时只读一次；读的过程中有写入，结果不缓存。"""
     with _cache_lock:
-        hit = _cache.get(name)
+        gate = _gates.setdefault(name, threading.Lock())
+    with gate:
+        with _cache_lock:
+            hit, generation = _cache.get(name), _generation
         if hit and time.time() - hit[0] < ttl:
             return hit[1]
-    value = load()
-    with _cache_lock:
-        _cache[name] = (time.time(), value)
-    return value
+        value = load()
+        with _cache_lock:
+            if generation == _generation:
+                _cache[name] = (time.time(), value)
+        return value
 
 
-def invalidate():
+def invalidate(listings=True):
+    """有写入后丢掉缓存。listings=False 时保留 EC2、SNS 的清单：读一遍要跨区域，和表里的写入无关。"""
+    global _generation
     with _cache_lock:
-        _cache.clear()
+        _generation += 1
+        for name in [n for n in _cache if listings or not n.startswith("aws:")]:
+            del _cache[name]
+
+
+def gather(*loaders):
+    """互不依赖的读取同时做。访问表一次要跨区域往返一次，串着读时间会叠起来。"""
+    if threading.current_thread().name.startswith("read"):
+        return [load() for load in loaders]   # 已经在读取线程里，再排队可能互相等
+    futures = [_readers.submit(load) for load in loaders]
+    return [f.result() for f in futures]
+
+
+def warm_up():
+    """读取线程各自建 DynamoDB 客户端和 TLS 连接要一两秒，连上后先在后台做掉。"""
+    for _ in range(READERS):
+        _readers.submit(store.get, "SETTINGS", "GLOBAL", False)
+    for _ in range(4):   # 任务列表两路同时查，用的是另一组线程
+        _readers.submit(store.list_requests, 1)
 
 
 def regions_():
@@ -349,10 +381,10 @@ def live_view(live, now):
 # ---------------------------------------------------------------- 总览
 def overview(query):
     now = store.now()
-    configs, catalog, lives = regions_(), catalog_(), live_()
-    nodes = [node_view(n, catalog, now) for n in nodes_()]
-    requests = requests_()
-    stats = cached("stats", lambda: store.stats_since(24), ttl=10)
+    configs, catalog, lives, raw, requests, stats, settings, held, events = gather(
+        regions_, catalog_, live_, nodes_, requests_, lambda: cached("stats", lambda: store.stats_since(24), ttl=10),
+        settings_, reservations_, lambda: cached("events", lambda: store.recent_events(30)))
+    nodes = [node_view(n, catalog, now) for n in raw]
     alive = [n for n in nodes if n["state"] not in fleet.GONE]
     spend = 0.0
     for node in nodes:
@@ -416,8 +448,6 @@ def overview(query):
                                                          request.get("max_price"), configs, catalog)):
             problems.append({"level": "error", "request_id": request["request_id"],
                              "text": f"任务 {request['request_id']} 当前没有任何区域可申请（请检查区域、机型、单价上限和配额）"})
-    settings = settings_()
-    held = reservations_()
     conf = idle.options(settings)
     reserved = [r for r in held.values() if r.get("state") == "active"]
     unused = [r for r in reserved if not r.get("in_use")]
@@ -458,31 +488,32 @@ def overview(query):
         "series": [{"hour": h, "types": series.get(h, {})} for h in hours],
         "matrix": matrix, "problems": problems[:20],
         "requests": [request_view(r, queue_positions(requests)) for r in running][:20],
-        "events": [clean(e) for e in cached("events", lambda: store.recent_events(30))],
+        "events": [clean(e) for e in events],
     }
 
 
 def summary(query):
     """顶栏用的几个数，任何页面都在轮询。"""
-    alive = [n for n in nodes_() if n["state"] not in fleet.GONE]
-    running = [r for r in requests_() if r["status"] == "running"]
+    nodes, requests, settings = gather(nodes_, requests_, settings_)
+    alive = [n for n in nodes if n["state"] not in fleet.GONE]
+    running = [r for r in requests if r["status"] == "running"]
     return {"nodes": len(alive), "hourly": round(sum(float(n.get("price_hour") or 0) for n in alive), 2),
-            "active": len(running), "watchdog_age": store.now() - int(settings_().get("watchdog_at") or 0)}
+            "active": len(running), "watchdog_age": store.now() - int(settings.get("watchdog_at") or 0)}
 
 
 # ---------------------------------------------------------------- 任务
 def list_requests(query):
-    requests = requests_()
+    requests, = gather(requests_)
     queue = queue_positions(requests)
     return {"requests": [request_view(r, queue) for r in requests]}
 
 
 def preflight(body):
-    configs, catalog = regions_(), catalog_()
-    need = need_from(body.get("items"), catalog, settings_())
+    configs, catalog, settings, nodes = gather(regions_, catalog_, settings_, nodes_)
+    need = need_from(body.get("items"), catalog, settings)
     allowed = region_names(body.get("regions"), configs)
     result = eligibility(need, allowed, as_price(body.get("max_price")), configs, catalog,
-                         used_vcpus(nodes_(), catalog))
+                         used_vcpus(nodes, catalog))
     hourly = {}
     for itype in need:
         prices = [r["types"][itype]["price"] for r in result if r["ok"] and r["types"][itype]["ok"]
@@ -512,7 +543,7 @@ def create_request(body, actor):
     if not 1 <= len(owner) <= 64:
         raise Bad("请填写申请人（64 字以内）")
     title = str(body.get("title") or "").strip()[:80]
-    configs, catalog, settings = regions_(), catalog_(), settings_()
+    configs, catalog, settings = gather(regions_, catalog_, settings_)
     need = need_from(body.get("items"), catalog, settings)
     allowed = region_names(body.get("regions"), configs)
     priority = as_int(body.get("priority", 2), 1, 3, "优先级")
@@ -550,10 +581,11 @@ def get_meta(rid):
 
 
 def request_detail(rid):
-    meta = get_meta(rid)
+    meta, configs, catalog, lives, regional, raw, requests, events = gather(
+        lambda: get_meta(rid), regions_, catalog_, live_, lambda: store.query(store.req_pk(rid), prefix="RGN#"),
+        nodes_, requests_, lambda: store.request_events(rid))
     now = store.now()
-    configs, catalog, lives = regions_(), catalog_(), live_()
-    mine = {i["region"]: i for i in store.query(store.req_pk(rid), prefix="RGN#")}
+    mine = {i["region"]: i for i in regional}
     allowed = meta.get("regions") or ["*"]
     rows = []
     for entry in eligibility(meta["need"], allowed, meta.get("max_price"), configs, catalog):
@@ -562,10 +594,10 @@ def request_detail(rid):
         rows.append(dict(entry, live=live_view(lives.get(name), now), attempts=own.get("attempts", 0),
                          last_code=own.get("last_code", ""), last_message=own.get("last_message", ""),
                          last_at=own.get("last_at", "")))
-    nodes = [node_view(n, catalog, now) for n in nodes_() if n.get("request_id") == rid]
-    queue = queue_positions(requests_())
+    nodes = [node_view(n, catalog, now) for n in raw if n.get("request_id") == rid]
+    queue = queue_positions(requests)
     return {"request": request_view(meta, queue), "regions": rows, "nodes": nodes,
-            "events": [clean(e) for e in store.request_events(rid)], "now": store.iso(now)}
+            "events": [clean(e) for e in events], "now": store.iso(now)}
 
 
 def update_request(rid, body, actor):
@@ -676,10 +708,9 @@ def quota_room(nodes, catalog, configs, held):
 
 
 def list_nodes(query):
-    now, catalog = store.now(), catalog_()
-    settings = settings_()
-    raw, held = nodes_(), reservations_()
-    fits = quota_room(raw, catalog, regions_(), held)
+    now = store.now()
+    raw, catalog, settings, held, configs = gather(nodes_, catalog_, settings_, reservations_, regions_)
+    fits = quota_room(raw, catalog, configs, held)
     nodes = []
     for node in raw:
         item = node_view(node, catalog, now)
@@ -806,8 +837,7 @@ def refresh_nodes(actor):
 
 # ---------------------------------------------------------------- 机型目录和区域
 def get_catalog(query):
-    catalog, configs = catalog_(), regions_()
-    settings = settings_()
+    catalog, configs, settings = gather(catalog_, regions_, settings_)
     types = []
     for name, item in sorted(catalog.items()):
         prices = [float(p) for p in (item.get("prices") or {}).values()]
@@ -943,15 +973,24 @@ def parallel(names, fn):
         except (BotoCoreError, templates.Invalid) as err:
             return name, None, str(err)[:200]
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=16) as pool:
         return list(pool.map(run, names))
 
 
+def template_list(name, fresh=False):
+    """区域里本部署的启动模板。跨区域读一遍要几秒，缓存 5 分钟；控制台改过模板或点“刷新”时重读。"""
+    key = "aws:templates:" + name
+    if fresh:
+        with _cache_lock:
+            _cache.pop(key, None)
+    return cached(key, lambda: templates.list_templates(awsx.client("ec2", name, control=True)), ttl=300)
+
+
 def list_templates(query):
-    configs = regions_()
+    configs, = gather(regions_)
     rows = []
-    for name, found, error in parallel(deployed_regions(),
-                                       lambda n: templates.list_templates(awsx.client("ec2", n, control=True))):
+    fresh = (query.get("fresh") or [""])[0] == "1"
+    for name, found, error in parallel(deployed_regions(), lambda n: template_list(n, fresh)):
         config = configs[name]
         rows.append({"region": name, "templates": found or [], "error": error, "selected": config.get("template") or {},
                      "overrides": config.get("template_overrides") or {}})
@@ -964,30 +1003,32 @@ def known_region(name):
     return awsx.client("ec2", name, control=True)
 
 
-def our_template(ec2, template_id):
-    """只处理本平台的启动模板。查询接口没法按资源限权，这里按 app 标签核对，免得读到账号里别的模板。"""
-    if template_id not in {t["id"] for t in templates.list_templates(ec2)}:
+def our_template(name, template_id):
+    """只处理本部署的启动模板。查询接口没法按资源限权，这里按标签核对，免得读到账号里别的模板。"""
+    if template_id not in {t["id"] for t in template_list(name)}:
         raise templates.Invalid("不是本平台的启动模板")
 
 
 def template_versions(name, template_id):
     ec2 = known_region(name)
     ssm = awsx.client("ssm", name, control=True)
-    our_template(ec2, template_id)
-    found = templates.versions(ec2, template_id)
-    images = {}
-    for version in found[:10]:
-        image = version["data"]["image_id"]
-        if image and image not in images:
-            try:
-                images[image] = templates.image_info(ec2, ssm, image)
-            except (ClientError, BotoCoreError, templates.Invalid) as err:
-                images[image] = {"error": str(err)[:200]}
+    our_template(name, template_id)
+    found, groups, keys = gather(
+        lambda: templates.versions(ec2, template_id),
+        lambda: [g for g in ec2.describe_security_groups(Filters=deployment.filters())["SecurityGroups"] if deployment.mine(g)],
+        lambda: ec2.describe_key_pairs()["KeyPairs"])
+
+    def info(image):
+        try:
+            return templates.image_info(ec2, ssm, image)
+        except (ClientError, BotoCoreError, templates.Invalid) as err:
+            return {"error": str(err)[:200]}
+
+    wanted = list(dict.fromkeys(v["data"]["image_id"] for v in found[:10] if v["data"]["image_id"]))
+    images = dict(zip(wanted, gather(*[lambda image=image: info(image) for image in wanted]))) if wanted else {}
     for version in found:
         version["image"] = images.get(version["data"]["image_id"])
     config = regions_()[name]
-    groups = ec2.describe_security_groups(Filters=[{"Name": "tag:app", "Values": ["gpu-hunter"]}])["SecurityGroups"]
-    keys = ec2.describe_key_pairs()["KeyPairs"]
     return {"versions": found, "selected": config.get("template") or {}, "subnets": config.get("subnets") or [],
             "overrides": config.get("template_overrides") or {},
             "security_groups": [{"id": g["GroupId"], "name": g["GroupName"]} for g in groups],
@@ -997,7 +1038,7 @@ def template_versions(name, template_id):
 def apply_template(name, template_id, changes, source, description, set_default, use):
     ec2 = known_region(name)
     ssm = awsx.client("ssm", name, control=True)
-    our_template(ec2, template_id)
+    our_template(name, template_id)
     version = templates.new_version(ec2, ssm, template_id, source, changes, description)
     if set_default:
         templates.set_default(ec2, template_id, version)
@@ -1051,7 +1092,7 @@ def bulk_templates(body, actor):
 def set_default_version(name, template_id, body, actor):
     version = as_int(body.get("version"), 1, 100000, "版本号")
     ec2 = known_region(name)
-    our_template(ec2, template_id)
+    our_template(name, template_id)
     templates.set_default(ec2, template_id, version)
     store.audit(actor, "设置默认模板版本", f"{name}/{template_id}", f"v{version}")
     return {"ok": True}
@@ -1059,8 +1100,8 @@ def set_default_version(name, template_id, body, actor):
 
 # ---------------------------------------------------------------- 配额
 def quota_table(query):
-    configs, catalog = regions_(), catalog_()
-    used = used_vcpus(nodes_(), catalog)
+    configs, catalog, nodes = gather(regions_, catalog_, nodes_)
+    used = used_vcpus(nodes, catalog)
     codes = {}
     for itype, item in catalog.items():
         codes.setdefault(item.get("quota_code", ""), []).append(itype)
@@ -1119,12 +1160,12 @@ def request_quota(name, body, actor):
 
 # ---------------------------------------------------------------- 设置、通知、导入导出
 def get_settings(query):
-    settings = settings_()
+    settings, = gather(settings_)   # 单次读取也走读取线程，它们的连接常用着
     view = configio.settings_view(settings)
     view.update(last_test=settings.get("last_test"), account=settings.get("account", ""),
                 control_role_arn=settings.get("control_role_arn", ""),
                 allowed_families=list(settings.get("allowed_families") or LAUNCHABLE),
-                watchdog_at=settings.get("watchdog_at"), table=store.table_name())
+                watchdog_at=settings.get("watchdog_at"), table=store.table_name(), deployment_id=deployment.deployment_id())
     return view
 
 
@@ -1151,16 +1192,6 @@ def sns_topics(query):
     if not re.match(r"^[a-z]{2}(-[a-z]+)+-\d$", region):
         raise Bad("区域代码不合法")
     sns = awsx.client("sns", region)
-    topics, kwargs = [], {}
-    while len(topics) < 200:
-        resp = sns.list_topics(**kwargs)
-        topics += [t["TopicArn"] for t in resp.get("Topics", [])]
-        if not resp.get("NextToken"):
-            break
-        kwargs["NextToken"] = resp["NextToken"]
-    allowed = settings_().get("allowed_topics")
-    if allowed:
-        topics = [t for t in topics if any(fnmatch.fnmatchcase(t, pattern) for pattern in allowed)]
 
     def describe(arn):
         try:
@@ -1169,7 +1200,25 @@ def sns_topics(query):
         except ClientError:
             return {"arn": arn, "name": arn.split(":")[-1], "subscriptions": None}
 
-    return {"region": region, "topics": [describe(a) for a in sorted(topics)[:50] if not a.endswith(".fifo")]}
+    def load():
+        topics, kwargs = [], {}
+        while len(topics) < 200:
+            resp = sns.list_topics(**kwargs)
+            topics += [t["TopicArn"] for t in resp.get("Topics", [])]
+            if not resp.get("NextToken"):
+                break
+            kwargs["NextToken"] = resp["NextToken"]
+        if allowed:
+            topics = [t for t in topics if any(fnmatch.fnmatchcase(t, pattern) for pattern in allowed)]
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            return list(pool.map(describe, [a for a in sorted(topics)[:50] if not a.endswith(".fifo")]))
+
+    allowed = gather(settings_)[0].get("allowed_topics")
+    key = "aws:sns:" + region
+    if (query.get("fresh") or [""])[0] == "1":
+        with _cache_lock:
+            _cache.pop(key, None)
+    return {"region": region, "topics": cached(key, load, ttl=60)}
 
 
 def test_notify(body, actor):
@@ -1222,7 +1271,8 @@ def import_config(body, actor):
 
 
 def audit_log(query):
-    return {"entries": [clean(e) for e in store.audit_list()]}
+    entries, = gather(store.audit_list)
+    return {"entries": [clean(e) for e in entries]}
 
 
 def dispatch_now(actor):
@@ -1262,7 +1312,8 @@ def route(method, parts, query, body, actor):
             return 200, quota_history(parts[1], query)
         raise Bad("没有这个接口", 404)
     result = write(method, parts, body, actor)
-    invalidate()
+    if path != "preflight":   # 预检不写任何东西
+        invalidate(listings=parts[0] == "templates")
     return result
 
 
